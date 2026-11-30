@@ -1507,6 +1507,39 @@ def _lr(text: str, x0: float, y0: float, x1: float, y1: float, conf: float = 0.9
     return OcrLine(text=text, confidence=conf, box=[[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
 
 
+def test_cdm_tilted_deposit_total_and_overlapping_note_counts():
+    def tilted(text, x0, y0, x1, y1, tilt=0, conf=0.99):
+        return OcrLine(text=text, confidence=conf, box=[
+            [x0, y0], [x1, y0 + tilt], [x1, y1 + tilt], [x0, y1]
+        ])
+
+    lines = [
+        _lr("COMMERCIAL BANK", 500, 200, 1500, 270),
+        _lr("CARDLESS DEPOSIT", 500, 1200, 1500, 1280),
+        _lr("NOTES", 518, 2298, 723, 2373),
+        _lr("VALUE", 854, 2297, 1058, 2376),
+        _lr("AMOUNT", 1685, 2335, 1938, 2419),
+        _lr("3", 690, 2442, 756, 2521),
+        _lr("32", 688, 2440, 759, 2612, conf=0.923),
+        _lr("2", 699, 2516, 751, 2601),
+        _lr("6", 692, 2594, 748, 2669),
+        _lr("100.00", 1077, 2457, 1312, 2532),
+        _lr("500.00", 1069, 2535, 1309, 2610),
+        tilted("LKR1,000.00", 837, 2603, 1302, 2675, 26),
+        _lr("300.00", 1681, 2487, 1943, 2572),
+        tilted("1.000.00", 1601, 2565, 1943, 2647, 28),
+        tilted("6.000.00", 1601, 2650, 1942, 2732, 26),
+        tilted("DEPOSIT AMOUNT:", 499, 2739, 1058, 2811, 30),
+        _lr("LKR", 1205, 2776, 1344, 2861),
+        tilted("7.300.00", 1597, 2808, 1943, 2893, 30),
+    ]
+    result = extract(lines)
+    assert result.amount == 7300.0
+    assert result.fields["NOTES"] == "3 | 2 | 6"
+    assert result.fields["VALUE"] == "LKR 100.00 | LKR 500.00 | LKR 1,000.00"
+    assert result.fields["AMOUNT"] == "300.00 | 1,000.00 | 6,000.00"
+
+
 def test_commercial_bank_e_receipt_two_column():
     """真实 Commercial Bank e-Receipt：左列标签、右列值两栏布局。"""
     lines = [

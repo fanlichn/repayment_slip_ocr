@@ -1850,6 +1850,13 @@ def _breakdown_from_columns(lines, total_amount: Optional[float]) -> List[Denomi
         cx = _line_center_x(ln.box)
         text = ln.text.strip()
         if cx < b1:
+            # A detector may merge adjacent quantities (e.g. 3 and 2 into 32).
+            # Such tall boxes span multiple rows and must not become a note count.
+            box_height = max(p[1] for p in ln.box) - min(p[1] for p in ln.box)
+            header_box = headers["notes"][0].box
+            header_height = max(p[1] for p in header_box) - min(p[1] for p in header_box)
+            if box_height > max(30.0, header_height * 1.5):
+                continue
             m = re.fullmatch(r"\d{1,3}", text)
             if m:
                 qty_rows.append((y - notes_header_y, int(m.group(0)), ln.confidence))
@@ -5710,18 +5717,21 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
         return _extract_ndb_receipt(lines, include_lines)
     if _is_sampath_cash_deposit(lines):
         return _extract_sampath_cash_deposit(lines, include_lines)
-    # iPay 屏幕照片存在整体轻微倾斜，按宽度比例保留接近水平的文字。
-    if _is_ipay_receipt(lines):
-        def usable_ipay_line(line):
+    # Photographed receipts can have a small perspective tilt. Absolute pixel
+    # thresholds alone discard long, high-resolution amount and label boxes.
+    if _is_ipay_receipt(lines) or _is_cash_deposit(lines):
+        is_cdm = _is_cash_deposit(lines)
+        def usable_near_horizontal_line(line):
             box = line.box
             width = max(point[0] for point in box) - min(point[0] for point in box)
+            slope = 0.12 if is_cdm else 0.07
             return not _is_rotated_box(box) or (
-                abs(box[0][1] - box[1][1]) <= max(25.0, width * 0.07)
-                and abs(box[2][1] - box[3][1]) <= max(25.0, width * 0.07)
+                abs(box[0][1] - box[1][1]) <= max(25.0, width * slope)
+                and abs(box[2][1] - box[3][1]) <= max(25.0, width * slope)
                 and abs(box[0][0] - box[3][0]) <= 25
                 and abs(box[1][0] - box[2][0]) <= 25
             )
-        lines = [ln for ln in lines if usable_ipay_line(ln)]
+        lines = [ln for ln in lines if usable_near_horizontal_line(ln)]
     else:
         lines = [ln for ln in lines if not _is_rotated_box(ln.box)]
 

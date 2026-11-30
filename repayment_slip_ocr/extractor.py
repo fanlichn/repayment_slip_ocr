@@ -2992,11 +2992,24 @@ def _extract_hnb_app_parties(lines) -> tuple[PartyOut, PartyOut]:
     if from_idx is not None:
         for j in range(from_idx + 1, len(ordered)):
             t = ordered[j].text.strip()
+            if _norm_label(t) == "from":
+                continue
+            if _norm_label(t) == "to":
+                break
             if re.fullmatch(r"[\d\s,.\-:/]+", t):
                 continue
             v = _clean(t)
             if v and not _looks_like_label_text(v):
-                payer.name = v
+                # Prefer the spaced OCR variant of the same name when its
+                # confidence is close, without merging different names.
+                same_name = [
+                    candidate for candidate in ordered
+                    if abs(_line_center_y(candidate.box) - _line_center_y(ordered[j].box)) <= 15
+                    and _norm_label(candidate.text) == _norm_label(v)
+                    and candidate.confidence >= ordered[j].confidence - 0.10
+                ]
+                best = max(same_name, key=lambda candidate: (candidate.text.count(" "), candidate.confidence))
+                payer.name = _clean(best.text)
                 break
 
     if to_idx is not None:
@@ -5898,10 +5911,14 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
         # ComBank / HNB App 金额常为独立 "LKR x,xxx.00" 行
         if not any("amount" in k.lower() for k in fields):
             for ln in lines:
-                m = re.search(r"(?i)\bLKR\s*([\d,]+(?:\.\d{2})?)", ln.text)
+                # OCR can read the thousands comma as a dot (10.000.00).
+                # Parse the complete number, not just its first decimal group.
+                m = re.search(r"(?i)\bLKR\s*(\d[\d,.\s]*)", ln.text)
                 if m:
-                    fields["Amount"] = f"LKR {m.group(1)}"
-                    break
+                    value = _parse_money(m.group(1))
+                    if value is not None:
+                        fields["Amount"] = f"LKR {value:,.2f}"
+                        break
         # HNB / ComBank App：结构化 From/To 写回扁平字段（API 只返回 fields）
         if _is_hnb_app_receipt(lines) or _is_to_only_receipt(lines):
             if payer.name:

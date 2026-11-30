@@ -2995,6 +2995,53 @@ def test_boc_flex_fund_transfer():
     assert r.fields["Beneficiary Bank"] == "Commercial Bank"
 
 
+def test_hnb_receipt_skips_duplicate_from_label_and_recovers_full_amount():
+    lines = [
+        _lr("HNB", 500, 500, 700, 545),
+        _lr("Fund Transfer Receipt", 300, 650, 900, 690),
+        _lr("LKR 19.392.00", 350, 860, 850, 900, 0.99),
+        _lr("LKR 19,392.00", 350, 860, 850, 900, 0.97),
+        _lr("From", 550, 1235, 650, 1275),
+        _lr("From", 552, 1236, 652, 1276, 0.90),
+        _lr("NIROSHANIKSS", 400, 1340, 800, 1390, 0.99),
+        _lr("NIROSHANI K S S", 400, 1340, 800, 1390, 0.95),
+        _lr("To", 550, 1455, 650, 1495),
+        _lr("Lak Artha Service - 1001096962", 250, 1560, 950, 1610),
+        _lr("Commercial Bank PLC", 350, 1820, 850, 1870),
+        _lr("Receiver reference-0774539447", 300, 1930, 900, 1980),
+        _lr("Transaction Reference-376829/162780674", 200, 2025, 1000, 2075),
+        _lr("Date/Time -28/11/2026 : 9.09AM", 250, 2110, 950, 2160),
+    ]
+    result = extract(lines)
+    assert result.fields["Amount"] == "LKR 19,392.00"
+    assert result.fields["Sender's Name"] == "NIROSHANI K S S"
+    assert result.fields["Date/Time"] == "2026-11-28 09:09:00"
+    assert result.fields["Beneficiary Account Number"] == "1001096962"
+    no_payer_name = [line for line in lines if not line.text.startswith("NIROSHANI")]
+    assert extract(no_payer_name).fields.get("Sender's Name") is None
+
+
+def test_commercial_bank_to_only_amount_keeps_full_ocr_number():
+    for text, expected in (
+        ("LKR 10.000.00", "LKR 10,000.00"),
+        ("LKR 10,000.00", "LKR 10,000.00"),
+        ("LKR 10.00", "LKR 10.00"),
+        ("LKR 1.000.000.00", "LKR 1,000,000.00"),
+    ):
+        lines = [
+            _lr("Transfer Successful!", 250, 840, 950, 890),
+            _lr(text, 340, 960, 820, 1000),
+            _lr("To", 550, 1080, 620, 1120),
+            _lr("Lak Artha Pvt Ltd", 350, 1200, 820, 1250),
+            _lr("1001096962", 450, 1280, 750, 1320),
+            _lr("Commercial Bank PLC", 380, 1490, 820, 1530),
+            _lr("Beneficiary Notified", 415, 1870, 790, 1910),
+        ]
+        result = extract(lines)
+        assert result.fields["Amount"] == expected
+        assert result.bank == "commercial_bank"
+
+
 def test_commercial_bank_to_only_transfer_successful():
     """Commercial Bank 手机 App「转账成功」回执：仅收款方（To）、无付款方区。
 

@@ -2422,6 +2422,27 @@ def _is_to_only_receipt(lines) -> bool:
     return any(ln.text.strip().strip(":：. ").lower() == "to" for ln in lines)
 
 
+def _is_hnb_notified_transfer_receipt(lines) -> bool:
+    """HNB success screen with a separate beneficiary bank and no sender section."""
+    full = " ".join(line.text.lower() for line in lines)
+    if any(marker in full for marker in (
+        "ipay", "vishwa", "ubgo", "ubgp", "unionbank", "union bank",
+        "nations trust", "nationstrust", "peoplespay", "boc smartpay", "flash",
+    )):
+        return False
+    labels = {_norm_label(line.text) for line in lines}
+    return (
+        "to" in labels
+        and "from" not in labels
+        and "transfer successful" in full
+        and "beneficiary notified" in full
+        and bool(re.search(r"\breceiver\s*reference\b", full))
+        and bool(re.search(r"\btransaction\s*reference\b", full))
+        and bool(re.search(r"(?i)\bdate\s*/\s*time\b", full))
+        and "make another payment" in full
+    )
+
+
 def _is_ipay_receipt(lines) -> bool:
     """iPay Transaction Summary：www.ipay.lk / 文件名 ipay_… / 正文 iPay 标识。"""
     full = " ".join(ln.text for ln in lines).lower()
@@ -2493,6 +2514,8 @@ def _detect_bank(lines) -> Optional[str]:
     # iPay 须抢在 HNB 之前：付款行常含 Hatton National
     if _is_ipay_receipt(lines):
         return "ipay"
+    if _is_hnb_notified_transfer_receipt(lines):
+        return "hnb"
     if _is_hnb_app_receipt(lines):
         return "hnb"
     for bank, markers in _BANK_MARKERS:

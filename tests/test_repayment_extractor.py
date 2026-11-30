@@ -3042,6 +3042,39 @@ def test_commercial_bank_to_only_amount_keeps_full_ocr_number():
         assert result.bank == "commercial_bank"
 
 
+def test_hnb_notified_transfer_with_commercial_beneficiary():
+    """The receiving bank must not determine the bank of this HNB screen."""
+    from repayment_slip_ocr.extractor import _is_hnb_notified_transfer_receipt
+
+    L = lambda txt, x0, x1, y: _lr(txt, x0, y - 18, x1, y + 18)
+    lines = [
+        L("Transfer Successful!", 254, 946, 878),
+        L("LKR 10,000.00", 340, 819, 982),
+        L("To", 560, 609, 1110),
+        L("lak Artha Pvt Ltd", 378, 816, 1234),
+        L("1001096962", 459, 744, 1306),
+        L("Commercial Bank PLC", 381, 819, 1528),
+        L("Receiver Reference -Lak cash", 320, 865, 1656),
+        L("Transaction reference", 384, 799, 1740),
+        L("-1446132/162598837", 390, 791, 1784),
+        L("Date/Time -27/11/2026 : 9.38 AM", 303, 949, 1871),
+        L("Beneficiary Notified", 412, 788, 2008),
+        L("Make Another Payment", 176, 638, 2278),
+    ]
+    result = extract(lines)
+
+    assert result.bank == "hnb"
+    assert result.fields["Beneficiary Bank"] == "Commercial Bank PLC"
+    assert result.fields["Beneficiary Account Number"] == "1001096962"
+    assert result.fields["Amount"] == "LKR 10,000.00"
+    assert result.fields["Date/Time"] == "2026-11-27 09:38:00"
+    assert result.fields["Transaction Reference"] == "1446132/162598837"
+    assert result.payer.name is None
+    assert result.payer.bank is None
+    assert not _is_hnb_notified_transfer_receipt(lines[:-1])
+    assert not _is_hnb_notified_transfer_receipt(lines + [L("UBgo", 10, 80, 40)])
+
+
 def test_commercial_bank_to_only_transfer_successful():
     """Commercial Bank 手机 App「转账成功」回执：仅收款方（To）、无付款方区。
 

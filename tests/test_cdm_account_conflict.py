@@ -53,6 +53,7 @@ def test_conflict_uses_rechecked_account_or_omits_unresolved_value(monkeypatch, 
     monkeypatch.setattr(main, "_engine", FakeEngine())
     monkeypatch.setattr(main, "load_image", lambda buf: image)
     monkeypatch.setattr(main, "build_variants", lambda *args, **kwargs: [{"name": "color_raw", "img": image}])
+    monkeypatch.setattr(main, "_is_supported_receipt_layout", lambda lines: True)
     monkeypatch.setattr(main, "_extract_timed", lambda *args, **kwargs: result)
     monkeypatch.setattr(main, "_verify_cdm_account_conflict", lambda *args: confirmed)
     monkeypatch.setattr(main, "_cdm_missing_party_fields", lambda result: False)

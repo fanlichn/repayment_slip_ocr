@@ -53,6 +53,76 @@ def test_paper_form_detection_requires_multiple_form_features():
     ))
 
 
+def test_unknown_layouts_do_not_become_successful_from_generic_fields():
+    def lines(*texts):
+        return [OcrLine(text=text, confidence=0.95, box=[[0, 0], [50, 0], [50, 10], [0, 10]]) for text in texts]
+
+    assert not main._is_supported_receipt_layout(lines(
+        "Transaction Receipt", "Transaction Successful!", "Reference Id", "633508157384",
+        "Date", "Time", "Recipient's Bank", "Commercial Bank", "Account No", "XXXXXX6962",
+        "Recipient's Name", "Amount", "6300.00 LKR", "Transaction Fee", "25.00 LKR",
+        "Description", "Success", "Purpose", "Transferred From",
+    ))
+    assert not main._is_supported_receipt_layout(lines(
+        "Transaction Successful", "Commercial Bank", "Amount 1,000.00", "Account No 1234567890"
+    ))
+    assert not main._is_supported_receipt_layout(lines(
+        "Fund Transfer Receipt", "From", "To", "Commercial Bank", "Receiver Reference"
+    ))
+    assert not main._is_supported_receipt_layout(lines(
+        "Transaction confirmation", "Pay to", "Amount (LKR)", "Trace No"
+    ))
+    assert not main._is_supported_receipt_layout(lines("some unrelated picture"))
+
+
+def test_supported_layouts_need_more_than_a_destination_bank():
+    def lines(*texts):
+        return [OcrLine(text=text, confidence=0.95, box=[[0, 0], [50, 0], [50, 10], [0, 10]]) for text in texts]
+
+    assert main._is_supported_receipt_layout(lines(
+        "COMMERCIAL BANK OF CEYLON PLC", "CARDLESS DEPOSIT", "TERMINAL ID", "DEPOSIT AMOUNT"
+    ))
+    assert main._is_supported_receipt_layout(lines(
+        "ComBank Q+ Digital Receipt", "Reference ID", "Bill Amount", "Transaction Fee", "Transferred From"
+    ))
+    assert main._is_supported_receipt_layout(lines(
+        "Transfer Successful!", "To", "Transaction reference", "Date/Time", "Beneficiary Notified"
+    ))
+    assert main._is_supported_receipt_layout(lines(
+        "Fund Transfer Receipt", "Pay From", "Bank Pan Asia Bank", "Pay To", "Retrieval Ref"
+    ))
+    assert main._is_supported_receipt_layout(lines(
+        "Fund Transfer Receipt", "Sender's Bank Bank of Ceylon", "Sender's Name", "Beneficiary Bank Commercial Bank of Ceylon"
+    ))
+    assert main._is_supported_receipt_layout(lines(
+        "People's Bank", "Transaction confirmation", "Pay to", "Amount (LKR)", "Trace No"
+    ))
+
+
+def test_unknown_layout_stops_before_field_extraction(monkeypatch):
+    class FakeEngine:
+        def recognize(self, image):
+            return [OcrLine(text=text, confidence=0.95, box=[[0, 0], [50, 0], [50, 10], [0, 10]])
+                    for text in ("Transaction Receipt", "Amount", "Commercial Bank")]
+
+    monkeypatch.setattr(main, "_engine", FakeEngine())
+    monkeypatch.setattr(main, "load_image", lambda buf: np.zeros((10, 10, 3), dtype=np.uint8))
+    monkeypatch.setattr(main, "build_variants", lambda *args, **kwargs: [{"name": "color", "img": None}])
+    monkeypatch.setattr(main, "_extract_timed", lambda *args, **kwargs: pytest.fail("must not extract fields"))
+    assert main._recognize_impl(b"image", include_lines=True) == {"success": False}
+
+
+def test_supported_looking_result_without_bank_is_rejected(monkeypatch):
+    image = np.zeros((10, 10, 3), dtype=np.uint8)
+    monkeypatch.setattr(main, "load_image", lambda buf: image)
+    monkeypatch.setattr(main, "build_variants", lambda *args, **kwargs: [])
+    monkeypatch.setattr(main, "_is_supported_receipt_layout", lambda lines: True)
+    monkeypatch.setattr(main, "_extract_timed", lambda *args, **kwargs: RepaymentResult(
+        success=True, bank=None, fields={"Amount": "1,000.00"}
+    ))
+    assert main._recognize_impl(b"image") == {"success": False}
+
+
 @pytest.mark.parametrize("include_lines", [False, True])
 @pytest.mark.parametrize("has_fields", [False, True])
 def test_api_omits_warnings_even_when_extractor_reports_them(monkeypatch, include_lines, has_fields):
@@ -66,6 +136,7 @@ def test_api_omits_warnings_even_when_extractor_reports_them(monkeypatch, includ
     image = np.zeros((10, 10, 3), dtype=np.uint8)
     monkeypatch.setattr(main, "load_image", lambda buf: image)
     monkeypatch.setattr(main, "build_variants", lambda *args, **kwargs: [])
+    monkeypatch.setattr(main, "_is_supported_receipt_layout", lambda lines: True)
     monkeypatch.setattr(main, "_extract_timed", lambda *args, **kwargs: result)
 
     response = main._recognize_impl(b"image", include_lines=include_lines)

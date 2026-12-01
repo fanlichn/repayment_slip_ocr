@@ -4,6 +4,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import numpy as np
+import cv2
 
 from app.ocr_engine import OcrLine
 from repayment_slip_ocr.main import (
@@ -25,6 +26,7 @@ from repayment_slip_ocr.main import (
     _priority_cdm_amount_crops,
     _priority_cdm_party_crops,
     _run_cdm_direct_line_windows,
+    _sideways_cdm_rotation,
 )
 
 
@@ -34,6 +36,28 @@ def _lr(text: str, x0, y0, x1, y1) -> OcrLine:
         confidence=0.9,
         box=[[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
     )
+
+
+def test_sideways_cdm_rotation_requires_vertical_header_and_deposit_anchors():
+    clockwise = [
+        _lr("DATE", 1550, 1650, 1630, 2000),
+        _lr("TIME", 1530, 1350, 1610, 1520),
+        _lr("TRACE", 1790, 1790, 1860, 1980),
+        _lr("TRANSACTION : CARDLESS DEPOSIT", 1950, 700, 2050, 2000),
+        _lr("DEPOSIT AMOUNT", 3745, 1190, 3840, 2040),
+    ]
+    assert _sideways_cdm_rotation(clockwise, 4160) == cv2.ROTATE_90_CLOCKWISE
+    counterclockwise = [
+        _lr(ln.text, 4160 - ln.box[1][0], ln.box[0][1], 4160 - ln.box[0][0], ln.box[2][1])
+        for ln in clockwise
+    ]
+    assert _sideways_cdm_rotation(counterclockwise, 4160) == cv2.ROTATE_90_COUNTERCLOCKWISE
+    assert _sideways_cdm_rotation(clockwise[:3], 4160) is None
+    assert _sideways_cdm_rotation([
+        _lr("DATE", 100, 100, 300, 140),
+        _lr("TIME", 400, 100, 600, 140),
+        _lr("CARDLESS DEPOSIT", 100, 400, 600, 440),
+    ], 1000) is None
 
 
 def test_single_note_total_stops_amount_retry_only_with_total_row_evidence():
@@ -47,6 +71,23 @@ def test_single_note_total_stops_amount_retry_only_with_total_row_evidence():
 
     assert _cdm_missing_deposit_amount(result, [subtotal, label])
     assert not _cdm_missing_deposit_amount(result, [subtotal, label, total])
+
+
+def test_missing_deposit_field_requires_retry_even_with_structured_amount():
+    result = SimpleNamespace(
+        doc_type="cash_deposit_slip", amount=7300.0,
+        fields={"NOTES": "1 | 3", "AMOUNT": "500.00 | 3,000.00"},
+    )
+    assert _cdm_missing_deposit_amount(result, [])
+
+
+def test_deposit_label_alone_does_not_stop_amount_retry():
+    label = _lr("DEPOSIT AMOUNT", 200, 900, 500, 940)
+    currency = _lr("LKR", 600, 900, 670, 940)
+    total = _lr("13,500.00", 900, 900, 1100, 940)
+    assert not _has_cdm_deposit_amount_text([label, currency])
+    assert _has_cdm_deposit_amount_text([label, currency, total])
+    assert _has_cdm_deposit_amount_text([_lr("DEPOSIT AMOUNT LKR 13,500.00", 200, 900, 1100, 940)])
 
 
 def test_amount_window_covers_sloping_total_when_deposit_label_is_missing():

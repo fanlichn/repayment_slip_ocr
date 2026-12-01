@@ -191,8 +191,8 @@ def _cdm_missing_deposit_amount(result, lines: List[OcrLine]) -> bool:
         )
     if dep and amt is not None:
         return False
-    if amt is not None and amt >= 100:
-        return False
+    # A structured amount inferred from unreliable note rows does not replace
+    # a missing outward DEPOSIT AMOUNT field; retry the amount region.
     return True
 
 
@@ -281,10 +281,15 @@ def _has_cdm_party_text(lines: List[OcrLine]) -> bool:
 
 
 def _has_cdm_deposit_amount_text(lines: List[OcrLine]) -> bool:
-    """金额带早停：须看到 DEPOSIT 标签，或明显大于面额面值的总额（如 11,400）。"""
-    blob = " ".join(ln.text.lower() for ln in lines)
-    if "deposit" in blob and "amount" in blob:
+    """金额带早停：须看到金额值，单独的 DEPOSIT AMOUNT 标签不够。"""
+    if _reliable_explicit_cdm_deposit_amount(lines) is not None:
         return True
+    for line in lines:
+        compact = re.sub(r"[^a-z]", "", line.text.lower())
+        if "depositamount" in compact:
+            amount = _parse_money(line.text)
+            if amount is not None and 100 <= amount < 50_000_000:
+                return True
     vals = []
     for ln in lines:
         low = ln.text.lower()
@@ -1644,6 +1649,42 @@ def _cdm_conflicting_account_row(lines: List[OcrLine]):
     return None
 
 
+def _is_unsupported_paper_deposit_form(lines: List[OcrLine]) -> bool:
+    """Identify counter deposit forms, not ATM or electronic deposit receipts."""
+    normalized = [re.sub(r"[^a-z0-9]", "", line.text.lower()) for line in lines]
+    has_title = any("depositslip" in text or "cashcreditslip" in text for text in normalized)
+    if not has_title:
+        return False
+    form_features = (
+        any("nameofaccountholder" in text for text in normalized),
+        any("chequeno" in text or "checkno" in text for text in normalized),
+        sum(bool(re.fullmatch(r"(?:20|50|100|200|500|1000|2000|5000)x", text)) for text in normalized) >= 2,
+        any("nameandaddressofthedepositor" in text for text in normalized),
+    )
+    return sum(form_features) >= 2
+
+
+def _sideways_cdm_rotation(lines: List[OcrLine], image_width: int) -> Optional[int]:
+    """Infer a 90-degree correction only from vertically oriented CDM anchors."""
+    header_positions = []
+    body_positions = []
+    for line in lines:
+        if not _is_tall_box(line.box):
+            continue
+        label = re.sub(r"[^a-z]", "", line.text.lower())
+        x = _line_center_x(line.box)
+        if label in {"date", "time", "trace", "terminalid"}:
+            header_positions.append(x)
+        elif "cardlessdeposit" in label or "depositamount" in label:
+            body_positions.append(x)
+    if len(header_positions) < 2 or not body_positions:
+        return None
+    difference = float(np.median(body_positions) - np.median(header_positions))
+    if abs(difference) < image_width * 0.1:
+        return None
+    return cv2.ROTATE_90_CLOCKWISE if difference > 0 else cv2.ROTATE_90_COUNTERCLOCKWISE
+
+
 def _verify_cdm_account_conflict(engine, variants, conflict):
     """Confirm a conflicting account with two separately preprocessed crops."""
     anchor, candidates = conflict
@@ -1686,13 +1727,32 @@ def _recognize_impl(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
         )
     lines: List[OcrLine] = []
     primary_lines: Dict[str, List[OcrLine]] = {}
-    for variant in variants:
+    index = 0
+    orientation_checked = False
+    while index < len(variants):
+        variant = variants[index]
         name = str(variant.get("name") or "unknown")
         with operation(f"primary:{name}"):
             with stage("ocr_primary_variant", variant=name):
                 recognized = _engine.recognize(variant["img"])
         primary_lines[name] = recognized
         lines.extend(recognized)
+        # A minimal OCR pass is needed to recognize the form; once identified,
+        # skip field extraction and all further OCR passes.
+        if _is_unsupported_paper_deposit_form(lines):
+            return {"success": False}
+        if not orientation_checked:
+            orientation_checked = True
+            rotation = _sideways_cdm_rotation(recognized, img.shape[1])
+            if rotation is not None:
+                img = cv2.rotate(img, rotation)
+                with stage("image_preprocess_sideways_cdm"):
+                    variants = build_variants(img, fast_denoise=settings.fast_preprocessing)
+                lines = []
+                primary_lines = {}
+                index = 0
+                continue
+        index += 1
 
     with stage("line_dedup", input_lines=len(lines)):
         unique = dedup_lines(lines)

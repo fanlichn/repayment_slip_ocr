@@ -6,6 +6,51 @@ import pytest
 
 from repayment_slip_ocr import cli, main
 from repayment_slip_ocr.schemas import RepaymentResult
+from app.ocr_engine import OcrLine
+
+
+def test_paper_deposit_form_returns_only_false_without_further_ocr(monkeypatch):
+    def line(text):
+        return OcrLine(text=text, confidence=0.95, box=[[0, 0], [50, 0], [50, 10], [0, 10]])
+
+    class FakeEngine:
+        calls = 0
+
+        def recognize(self, image):
+            self.calls += 1
+            return [line(text) for text in (
+                "SEYLAN", "Deposit Slip", "Name of Account Holder", "Cheque No.",
+                "20X", "50X", "5000X", "Cash Deposit", "5,000.00",
+            )]
+
+    engine = FakeEngine()
+    monkeypatch.setattr(main, "_engine", engine)
+    monkeypatch.setattr(main, "load_image", lambda buf: np.zeros((10, 10, 3), dtype=np.uint8))
+    monkeypatch.setattr(main, "build_variants", lambda *args, **kwargs: [
+        {"name": "color", "img": None}, {"name": "enhanced", "img": None},
+    ])
+    monkeypatch.setattr(main, "_extract_timed", lambda *args, **kwargs: pytest.fail("must not extract fields"))
+
+    assert main._recognize_impl(b"image", include_lines=True) == {"success": False}
+    assert engine.calls == 1
+
+
+def test_paper_form_detection_requires_multiple_form_features():
+    def lines(*texts):
+        return [OcrLine(text=text, confidence=0.95, box=[[0, 0], [50, 0], [50, 10], [0, 10]]) for text in texts]
+
+    assert main._is_unsupported_paper_deposit_form(lines(
+        "CASH CREDIT SLIP", "Name of Account Holder", "5000 X", "1000 X"
+    ))
+    assert not main._is_unsupported_paper_deposit_form(lines(
+        "COMMERCIAL BANK", "CARDLESS DEPOSIT", "NOTES", "VALUE", "AMOUNT", "DEPOSIT AMOUNT"
+    ))
+    assert not main._is_unsupported_paper_deposit_form(lines(
+        "Seylan Bank", "Cash Deposit", "Transaction Successful"
+    ))
+    assert not main._is_unsupported_paper_deposit_form(lines(
+        "Deposit Slip", "Amount", "Transaction Successful"
+    ))
 
 
 @pytest.mark.parametrize("include_lines", [False, True])

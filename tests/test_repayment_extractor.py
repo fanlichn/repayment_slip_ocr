@@ -1507,6 +1507,36 @@ def _lr(text: str, x0: float, y0: float, x1: float, y1: float, conf: float = 0.9
     return OcrLine(text=text, confidence=conf, box=[[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
 
 
+def test_cdm_curved_total_label_keeps_amount_and_note_rows():
+    def line(text, box):
+        return OcrLine(text=text, confidence=0.99, box=box)
+
+    lines = [
+        _lr("COMMERCIAL BANK", 300, 200, 1500, 270),
+        _lr("CARDLESS DEPOSIT", 400, 1200, 1500, 1280),
+        line("NOTES", [[456, 2392], [639, 2359], [654, 2440], [471, 2473]]),
+        line("VALUE", [[753, 2347], [937, 2331], [943, 2408], [760, 2424]]),
+        line("AMOUNT", [[1473, 2315], [1686, 2331], [1680, 2407], [1467, 2391]]),
+        _lr("4", 637, 2499, 688, 2563),
+        _lr("4", 642, 2563, 692, 2626),
+        _lr("1", 654, 2635, 688, 2682),
+        _lr("100.00", 957, 2457, 1163, 2517),
+        _lr("500.00", 957, 2517, 1162, 2581),
+        line("LKR 5,000.00", [[766, 2603], [1169, 2560], [1176, 2633], [773, 2676]]),
+        _lr("400.00", 1472, 2447, 1681, 2526),
+        _lr("2,000.00", 1408, 2506, 1682, 2594),
+        _lr("5,000.00", 1404, 2565, 1686, 2658),
+        line("DEPOSIT AMOUNT:", [[494, 2783], [968, 2694], [982, 2767], [508, 2856]]),
+        _lr("LKR", 1093, 2690, 1207, 2758),
+        line("7.400.00", [[1415, 2683], [1682, 2714], [1674, 2786], [1407, 2756]]),
+    ]
+    result = extract(lines)
+    assert result.amount == 7400.0
+    assert result.fields["NOTES"] == "4 | 4 | 1"
+    assert result.fields["VALUE"] == "LKR 100.00 | LKR 500.00 | LKR 5,000.00"
+    assert result.fields["AMOUNT"] == "400.00 | 2,000.00 | 5,000.00"
+
+
 def test_cdm_tilted_deposit_total_and_overlapping_note_counts():
     def tilted(text, x0, y0, x1, y1, tilt=0, conf=0.99):
         return OcrLine(text=text, confidence=conf, box=[

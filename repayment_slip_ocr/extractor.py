@@ -5724,7 +5724,10 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
         def usable_near_horizontal_line(line):
             box = line.box
             width = max(point[0] for point in box) - min(point[0] for point in box)
-            slope = 0.12 if is_cdm else 0.07
+            # Curved ATM slips can tilt the NOTES and deposit-total labels more
+            # than nearby numbers; keep the broader tolerance to these labels.
+            label = _norm_label(line.text)
+            slope = 0.24 if is_cdm and label in {"notes", "depositamount"} else (0.12 if is_cdm else 0.07)
             return not _is_rotated_box(box) or (
                 abs(box[0][1] - box[1][1]) <= max(25.0, width * slope)
                 and abs(box[2][1] - box[3][1]) <= max(25.0, width * slope)

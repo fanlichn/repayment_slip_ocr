@@ -5649,6 +5649,52 @@ def _is_sampath_cash_deposit(lines) -> bool:
     )
 
 
+def _sampath_identifier_candidates(lines, label: str) -> dict[str, float]:
+    """Collect identifier readings from the label row, keeping OCR confidence."""
+    label_norm = _norm_label(label)
+    pattern = r"\d{4,12}" if label == "TRX ID" else r"(?=.*\d)[A-Z0-9]{6,}(?:-[A-Z0-9]+)?"
+    candidates: dict[str, float] = {}
+
+    def add(text, confidence):
+        value = _clean(text).upper()
+        if re.fullmatch(pattern, value):
+            candidates[value] = max(candidates.get(value, 0.0), float(confidence or 0.0))
+
+    for anchor in lines:
+        inline = _value_after_label(anchor.text, label)
+        if inline:
+            add(inline, anchor.confidence)
+        if _norm_label(anchor.text) != label_norm:
+            continue
+        top = min(point[1] for point in anchor.box)
+        bottom = max(point[1] for point in anchor.box)
+        right = max(point[0] for point in anchor.box)
+        for value_line in lines:
+            if value_line is anchor or min(point[0] for point in value_line.box) < right - 20:
+                continue
+            value_top = min(point[1] for point in value_line.box)
+            value_bottom = max(point[1] for point in value_line.box)
+            overlap = min(bottom, value_bottom) - max(top, value_top)
+            if overlap < 0.5 * min(bottom - top, value_bottom - value_top):
+                continue
+            add(value_line.text, value_line.confidence)
+    return candidates
+
+
+def _choose_sampath_identifier(candidates: dict[str, float], *, atm_id: str = "") -> Optional[str]:
+    if not candidates:
+        return None
+    # A matching ATM prefix can disambiguate OCR variants, without inventing
+    # characters or assuming that every reference must use that prefix.
+    matching = [value for value in candidates if atm_id and value.startswith(atm_id)]
+    if len(matching) == 1:
+        return matching[0]
+    ranked = sorted(candidates.items(), key=lambda item: item[1], reverse=True)
+    if len(ranked) > 1 and ranked[0][1] - ranked[1][1] < 0.02:
+        return None
+    return ranked[0][0]
+
+
 def _extract_sampath_cash_deposit(lines, include_lines: bool) -> RepaymentResult:
     labels = (
         "DATE", "TIME", "ATM ID", "TRX ID", "TRANSACTION", "CUSTOMER NAME",
@@ -5659,6 +5705,16 @@ def _extract_sampath_cash_deposit(lines, include_lines: bool) -> RepaymentResult
         value = _match_label_value(lines, [key])
         if value:
             fields[key] = value
+    for key in ("TRX ID", "REFNO"):
+        candidates = _sampath_identifier_candidates(lines, key)
+        if candidates:
+            identifier = _choose_sampath_identifier(
+                candidates, atm_id=str(fields.get("ATM ID", "")).upper() if key == "REFNO" else ""
+            )
+            if identifier is None:
+                fields.pop(key, None)
+            else:
+                fields[key] = identifier
 
     amount = _parse_money(fields.get("TOTAL", ""))
     if amount is not None:

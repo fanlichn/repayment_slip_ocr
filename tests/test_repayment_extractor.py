@@ -447,6 +447,44 @@ def test_sampath_cash_deposit_fields_and_date_time():
     assert result.fields["REMARK"] == "MAHENDRAN"
     assert result.fields["TRX ID"] == "292131"
 
+
+def test_sampath_cash_deposit_picks_supported_identifier_candidates():
+    lines = [
+        _lr("Sampath Bank PLC", 600, 300, 1150, 350),
+        _lr("CARDLESS CASH DEPOSIT", 850, 800, 1700, 860),
+        _lr("ATM ID", 1059, 583, 1301, 662),
+        _lr("A0010051", 1488, 597, 1790, 677, 0.98),
+        _lr("TRX ID", 1062, 656, 1299, 733),
+        _lr("720247", 1569, 673, 1797, 748, 0.997),
+        _lr("720241", 1570, 670, 1800, 750, 0.932),
+        _lr("REFNO", 205, 2033, 412, 2099),
+        _lr("A001005120261202134202-03", 610, 2037, 1577, 2097, 0.994),
+        _lr("8001005120261202134202-03", 610, 2035, 1577, 2097, 0.985),
+    ]
+    result = extract(lines)
+    assert result.fields["ATM ID"] == "A0010051"
+    assert result.fields["TRX ID"] == "720247"
+    assert result.references.transaction_id == "720247"
+    assert result.fields["REFNO"] == "A001005120261202134202-03"
+
+
+def test_sampath_ambiguous_identifiers_are_not_guessed():
+    lines = [
+        _lr("Sampath Bank PLC", 100, 10, 300, 30),
+        _lr("CARDLESS CASH DEPOSIT", 100, 50, 400, 70),
+        _lr("TRX ID", 100, 100, 200, 130),
+        _lr("720247", 300, 100, 400, 130, 0.99),
+        _lr("720241", 300, 100, 400, 130, 0.98),
+        _lr("REFNO", 100, 200, 200, 230),
+        _lr("X001005120261202134202-03", 300, 200, 600, 230, 0.99),
+        _lr("Y001005120261202134202-03", 300, 200, 600, 230, 0.98),
+    ]
+    result = extract(lines)
+    assert "TRX ID" not in result.fields
+    assert "REFNO" not in result.fields
+    assert result.references.transaction_id is None
+
+
 def test_cdm_trace_digits_do_not_override_time():
     lines = [
         _lr("COMMERCIAL BANK OF CEYLON PLC", 340, 870, 1250, 930),

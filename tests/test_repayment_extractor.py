@@ -448,6 +448,52 @@ def test_sampath_cash_deposit_fields_and_date_time():
     assert result.fields["TRX ID"] == "292131"
 
 
+def test_sampath_cardless_deposit_with_joined_id_and_missing_separators():
+    lines = [
+        _lr("Sampath Bank PLC", 797, 1411, 1403, 1521),
+        _lr("DATE", 322, 1592, 484, 1668),
+        _lr("02/12/2026", 575, 1580, 957, 1656),
+        _lr("TIME", 322, 1664, 480, 1736),
+        _lr("15:1856", 579, 1648, 890, 1728, 0.963),
+        _lr("15:18:56", 575, 1652, 890, 1728, 0.897),
+        _lr("ATM ID A0005381", 1170, 1539, 1764, 1637),
+        _lr("TRX ID816503", 1174, 1615, 1700, 1709),
+        _lr("TRANSACTION", 325, 1796, 743, 1876),
+        _lr("CARDLESS DEPOSIT", 1178, 1759, 1780, 1849),
+        _lr("CUSTOMER NAME", 321, 1935, 815, 2021),
+        _lr("LAK ARTHA SERVICES P", 1174, 1895, 1974, 1997, 0.93),
+        _lr("LAK ARTHA SERVICES (P", 1174, 1895, 1974, 1997, 0.927),
+        _lr("LAR ARIHA SERVICLS P", 1182, 1891, 1971, 1997, 0.66),
+        _lr("VT) LTD", 317, 2015, 600, 2097),
+        _lr("ACCOUNT NUMBER", 313, 2075, 863, 2177),
+        _lr("000911004008", 1186, 2047, 1653, 2145),
+        _lr("AMOUNT", 1345, 2195, 1585, 2285),
+        _lr("3.000.00", 1345, 2267, 1673, 2365),
+        _lr("TOTAL", 330, 2696, 520, 2772),
+        _lr("LKR 3.00000", 702, 2667, 1184, 2765),
+        _lr("STATUS", 321, 2768, 564, 2848),
+        _lr("SUCCESS", 718, 2755, 993, 2837),
+        _lr("REFNO", 322, 2848, 536, 2932),
+        _lr("A000538120261202151829-01", 710, 2811, 1704, 2921),
+    ]
+    result = extract(lines)
+    assert result.success is True
+    assert result.bank == "sampath_bank"
+    assert result.fields["TRX ID"] == "816503"
+    assert result.fields["CUSTOMER NAME"] == "LAK ARTHA SERVICES (PVT) LTD"
+    assert result.fields["TOTAL"] == "3,000.00"
+    assert result.fields["Date & Time"] == "2026-12-02 15:18:56"
+    assert result.fields["REFNO"] == "A000538120261202151829-01"
+
+    from repayment_slip_ocr.extractor import _sampath_recover_corroborated_total
+    assert _sampath_recover_corroborated_total(lines, "LKR 3.00000") == 3000
+    assert _sampath_recover_corroborated_total(
+        [line for line in lines if line.text != "3.000.00"], "LKR 3.00000"
+    ) is None
+    uncertain = extract([line for line in lines if line.text != "3.000.00"])
+    assert "TOTAL" not in uncertain.fields
+
+
 def test_sampath_cash_deposit_picks_supported_identifier_candidates():
     lines = [
         _lr("Sampath Bank PLC", 600, 300, 1150, 350),

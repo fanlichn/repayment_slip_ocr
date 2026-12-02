@@ -83,6 +83,9 @@ def test_supported_layouts_need_more_than_a_destination_bank():
         "COMMERCIAL BANK OF CEYLON PLC", "CARDLESS DEPOSIT", "TERMINAL ID", "DEPOSIT AMOUNT"
     ))
     assert main._is_supported_receipt_layout(lines(
+        "Sampath Bank PLC", "CARDLESS DEPOSIT", "ATM ID", "TRX ID", "TOTAL"
+    ))
+    assert main._is_supported_receipt_layout(lines(
         "ComBank Q+ Digital Receipt", "Reference ID", "Bill Amount", "Transaction Fee", "Transferred From"
     ))
     assert main._is_supported_receipt_layout(lines(

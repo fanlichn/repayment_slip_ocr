@@ -5645,7 +5645,7 @@ def _extract_ndb_receipt(lines, include_lines: bool) -> RepaymentResult:
 def _is_sampath_cash_deposit(lines) -> bool:
     text = " ".join(line.text.lower() for line in lines)
     return bool(re.search(r"\bsampath\s+bank\b", text)) and bool(
-        re.search(r"\bcardless\s+cash\s+deposit\b", text)
+        re.search(r"\bcardless\s+(?:cash\s+)?deposit\b", text)
     )
 
 
@@ -5661,6 +5661,11 @@ def _sampath_identifier_candidates(lines, label: str) -> dict[str, float]:
             candidates[value] = max(candidates.get(value, 0.0), float(confidence or 0.0))
 
     for anchor in lines:
+        if label == "TRX ID":
+            # OCR often joins the last label character to the first digit.
+            joined = re.search(r"(?i)\btrx\s*id\s*[:：]?\s*(\d{4,12})(?!\d)", anchor.text)
+            if joined:
+                add(joined.group(1), anchor.confidence)
         inline = _value_after_label(anchor.text, label)
         if inline:
             add(inline, anchor.confidence)
@@ -5695,6 +5700,47 @@ def _choose_sampath_identifier(candidates: dict[str, float], *, atm_id: str = ""
     return ranked[0][0]
 
 
+def _sampath_row_values(lines, label: str):
+    """Yield OCR values on the same row as an exact Sampath field label."""
+    for anchor in lines:
+        if _norm_label(anchor.text) != _norm_label(label):
+            continue
+        top = min(point[1] for point in anchor.box)
+        bottom = max(point[1] for point in anchor.box)
+        right = max(point[0] for point in anchor.box)
+        for other in lines:
+            if other is anchor or min(point[0] for point in other.box) < right - 20:
+                continue
+            value_top = min(point[1] for point in other.box)
+            value_bottom = max(point[1] for point in other.box)
+            overlap = min(bottom, value_bottom) - max(top, value_top)
+            if overlap >= 0.5 * min(bottom - top, value_bottom - value_top):
+                yield other
+
+
+def _sampath_recover_corroborated_total(lines, total_text: str) -> Optional[float]:
+    """Recover a missing decimal separator only with a matching table amount."""
+    compact = re.sub(r"(?i)\s|lkr|rs\.?", "", total_text or "")
+    match = re.fullmatch(r"(\d{1,3})[.,](\d{3})00", compact)
+    if not match:
+        return None
+    candidate = float(int(match.group(1) + match.group(2)))
+    amount_headers = [line for line in lines if _norm_label(line.text) == "amount"]
+    total_labels = [line for line in lines if _norm_label(line.text) == "total"]
+    for header in amount_headers:
+        left = min(point[0] for point in header.box)
+        right = max(point[0] for point in header.box)
+        header_y = _line_center_y(header.box)
+        total_y = min((_line_center_y(label.box) for label in total_labels), default=float("inf"))
+        for line in lines:
+            x = _line_center_x(line.box)
+            y = _line_center_y(line.box)
+            if left - 100 <= x <= right + 200 and header_y < y < total_y:
+                if _parse_money(line.text) == candidate:
+                    return candidate
+    return None
+
+
 def _extract_sampath_cash_deposit(lines, include_lines: bool) -> RepaymentResult:
     labels = (
         "DATE", "TIME", "ATM ID", "TRX ID", "TRANSACTION", "CUSTOMER NAME",
@@ -5716,7 +5762,43 @@ def _extract_sampath_cash_deposit(lines, include_lines: bool) -> RepaymentResult
             else:
                 fields[key] = identifier
 
+    # Prefer a syntactically complete clock time over a higher-confidence OCR
+    # variant that joined minutes and seconds (e.g. 15:1856).
+    date_value = fields.get("DATE", "")
+    time_candidates = [line for line in _sampath_row_values(lines, "TIME")
+        if re.fullmatch(r"(?i)\s*(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?\s*(?:am|pm)?\s*", line.text)
+        and _parse_datetime(f"{date_value} {line.text}")]
+    if time_candidates:
+        fields["TIME"] = max(time_candidates, key=lambda line: line.confidence).text.strip()
+    name_candidates = [line for line in _sampath_row_values(lines, "CUSTOMER NAME")
+        if _looks_like_lak_artha_name(line.text)]
+    if name_candidates:
+        max_confidence = max(line.confidence for line in name_candidates)
+        close_candidates = [line for line in name_candidates if line.confidence >= max_confidence - 0.02]
+        best_name = max(close_candidates, key=lambda line: (line.text.rstrip().endswith("(P"), line.confidence))
+        name = best_name.text.strip()
+        # Some ATM receipts wrap '(PVT) LTD' back to the left edge of the next
+        # line. Join it only when both pieces are actually present before the
+        # account-number row.
+        if name.endswith("(P"):
+            name_y = _line_center_y(best_name.box)
+            account_ys = [_line_center_y(line.box) for line in lines
+                          if _norm_label(line.text) == "accountnumber" and _line_center_y(line.box) > name_y]
+            account_y = min(account_ys, default=name_y)
+            continuations = [line for line in lines if name_y < _line_center_y(line.box) < account_y
+                             and re.fullmatch(r"(?i)\s*vt\s*\)\s*ltd\s*", line.text)]
+            if continuations:
+                name += max(continuations, key=lambda line: line.confidence).text.strip()
+        fields["CUSTOMER NAME"] = name
+
     amount = _parse_money(fields.get("TOTAL", ""))
+    recovered = _sampath_recover_corroborated_total(lines, fields.get("TOTAL", ""))
+    if recovered is not None:
+        amount = recovered
+    elif re.fullmatch(r"\d{1,3}[.,]\d{3}00", re.sub(r"(?i)\s|lkr|rs\.?", "", fields.get("TOTAL", ""))):
+        # Without matching row evidence, don't return a truncated amount.
+        fields.pop("TOTAL", None)
+        amount = None
     if amount is not None:
         fields["TOTAL"] = f"{amount:,.2f}"
 

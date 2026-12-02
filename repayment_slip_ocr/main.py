@@ -48,7 +48,6 @@ from .extractor import (
     extract,
 )
 from .worker import OcrTimeout, OcrWorker
-from . import extractor as receipt_layouts
 
 setup_logging("repayment_ocr")
 
@@ -1665,68 +1664,6 @@ def _is_unsupported_paper_deposit_form(lines: List[OcrLine]) -> bool:
     return sum(form_features) >= 2
 
 
-def _is_supported_receipt_layout(lines: List[OcrLine]) -> bool:
-    """Accept explicitly implemented receipt layouts, not a beneficiary bank name."""
-    full = " ".join(line.text.lower() for line in lines)
-    compact = re.sub(r"[^a-z0-9]", "", full)
-    # These layouts have dedicated, structure-based parsers.
-    dedicated = (
-        receipt_layouts._is_cdb_self_receipt,
-        receipt_layouts._is_combank_qplus_receipt,
-        receipt_layouts._is_nations_transaction_summary,
-        receipt_layouts._is_flash_transfer_receipt,
-        receipt_layouts._is_dfcc_transfer_receipt,
-        receipt_layouts._is_combank_digital_deposit,
-        receipt_layouts._is_dialog_pay_receipt,
-        receipt_layouts._is_seylan_cash_deposit,
-        receipt_layouts._is_paymaster_transfer_receipt,
-        receipt_layouts._is_ndb_receipt,
-        receipt_layouts._is_sampath_cash_deposit,
-        receipt_layouts._is_hnb_notified_transfer_receipt,
-    )
-    if any(check(lines) for check in dedicated):
-        return True
-    if receipt_layouts._is_cash_deposit(lines) and (
-        "commercialbank" in compact or "combank" in compact
-    ):
-        return True
-    if any(part in compact for part in ("peoplespay", "peoplesbank")):
-        if any(check(lines) for check in (
-            receipt_layouts._is_peoples_otp,
-            receipt_layouts._is_peoples_pay_layout,
-            receipt_layouts._is_peoples_pay_sinhala_layout,
-        )):
-            return True
-    # Older supported formats use shared extractors, so require their specific
-    # title/brand together with characteristic receipt sections.
-    if receipt_layouts._is_ipay_receipt(lines):
-        return all(part in compact for part in ("transaction", "from", "to"))
-    if "ereceipt" in compact and any(
-        part in compact for part in ("bankreferencenumber", "sendersaccountnumber", "transferwithincombank")
-    ):
-        return True
-    if "vishwa" in compact and "beneficiary" in compact and "transaction" in compact:
-        return True
-    if any(part in compact for part in ("ubgo", "ubgp", "unionbank")):
-        return "transfer" in compact and "reference" in compact and "payto" in compact
-    if "nsbonlinebanking" in compact:
-        return "sourceaccount" in compact and "receiveraccount" in compact and "transaction" in compact
-    if any(part in compact for part in ("lbfinance", "cashinmobile", "lbcim")):
-        return "fundtransfer" in compact and "acknowledgement" in compact
-    if "panasiabank" in compact:
-        return "payfrom" in compact and "payto" in compact and "retrievalref" in compact
-    if "fundtransferreceipt" in compact and "receiverreference" in compact:
-        return ("hnb" in compact or "hattonnational" in compact) and "from" in compact and "to" in compact
-    if "beneficiarynotified" in compact and "transfersuccessful" in compact:
-        return "transactionreference" in compact and "datetime" in compact
-    if re.search(r"(?<!commercial )\bbank\s+of\s+ceylon\b|\bboc\b", full):
-        return any(check(lines) for check in (
-            receipt_layouts._is_boc_app, receipt_layouts._is_boc_smartpay,
-            receipt_layouts._is_boc_flex, receipt_layouts._is_boc_mobile_txn_details,
-        )) or ("fundtransferreceipt" in compact and "sendersname" in compact and "beneficiary" in compact)
-    return False
-
-
 def _sideways_cdm_rotation(lines: List[OcrLine], image_width: int) -> Optional[int]:
     """Infer a 90-degree correction only from vertically oriented CDM anchors."""
     header_positions = []
@@ -1820,8 +1757,6 @@ def _recognize_impl(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
     with stage("line_dedup", input_lines=len(lines)):
         unique = dedup_lines(lines)
 
-    if not _is_supported_receipt_layout(unique):
-        return {"success": False}
     result = _extract_timed(unique, include_lines=False, pass_name="initial")
     account_conflict = (
         _cdm_conflicting_account_row(unique)
@@ -2061,9 +1996,6 @@ def _recognize_impl(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
 
     result.elapsed_ms = (time.perf_counter() - t0) * 1000
     with stage("result_assembly"):
-        # A supported-looking layout without a known source is still unknown.
-        if not result.bank:
-            return {"success": False}
         out: Dict[str, Any] = {"success": result.success}
         out.update(result.fields if result.fields else _structured_fallback(result))
         if account_conflict:

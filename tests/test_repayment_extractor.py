@@ -551,6 +551,26 @@ def test_cdm_trace_digits_do_not_override_time():
     assert "TIME" not in extract([ln for ln in lines if ln.text != "12:12"]).fields
 
 
+def test_cdm_tilted_trace_row_does_not_take_time_digits():
+    def line(text, confidence, box):
+        return OcrLine(text=text, confidence=confidence, box=box)
+
+    lines = [
+        _lr("COMMERCIAL BANK", 300, 100, 1600, 180),
+        _lr("CARDLESS DEPOSIT", 850, 1200, 1650, 1280),
+        _lr("DATE", 300, 719, 494, 817),
+        _lr("02/12/26", 287, 789, 658, 915),
+        _lr("TIME", 808, 774, 986, 874),
+        line("2047", 0.946, [[815, 854], [1026, 874], [1019, 950], [808, 930]]),
+        line("TRACE", 0.996, [[288, 917], [523, 942], [514, 1031], [279, 1006]]),
+        line("6058", 0.914, [[809, 977], [1002, 1003], [989, 1091], [797, 1065]]),
+    ]
+    result = extract(lines)
+    assert result.fields["TRACE"] == "6058"
+    assert result.fields["TIME"] == "20:47"
+    assert result.fields["Date & Time"] == "2026-12-02 20:47:00"
+
+
 def test_cdm_mutwal_recovered_total_replaces_partial_row_amount():
     # Real OCR geometry: deposit/AMOUNT headers are absent; the original total
     # lost its leading digit. A tight recognition-only crop restores 5.500.00.

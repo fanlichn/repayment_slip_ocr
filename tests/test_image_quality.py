@@ -33,6 +33,31 @@ def test_completeness_reports_visible_clipping_and_ambiguous_frames():
     assert completeness(np.full((400, 600, 3), 255, dtype=np.uint8)) == "unknown"
 
 
+def test_completeness_detects_multiple_rows_cut_at_image_edge():
+    screenshot = np.full((420, 600, 3), 255, dtype=np.uint8)
+    for row in range(70, 371, 60):
+        cv2.putText(screenshot, "TRANSFER AMOUNT 1000", (20, row),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 2, cv2.LINE_AA)
+    assert completeness(screenshot[:, 25:]) == "incomplete"
+    # A full-frame screenshot alone provides no proof of completeness.
+    assert completeness(screenshot) == "unknown"
+
+
+def test_completeness_accepts_inset_screenshot_and_paper_corner():
+    screenshot = np.full((600, 400, 3), 190, dtype=np.uint8)
+    cv2.rectangle(screenshot, (25, 70), (375, 460), (255, 255, 255), -1)
+    cv2.rectangle(screenshot, (25, 461), (375, 500), (30, 30, 180), -1)
+    cv2.putText(screenshot, "PAYMENT", (60, 160), cv2.FONT_HERSHEY_SIMPLEX,
+                1.0, (0, 0, 0), 2, cv2.LINE_AA)
+    assert completeness(screenshot) == "complete"
+
+    photo = np.full((400, 400, 3), 30, dtype=np.uint8)
+    cv2.fillConvexPoly(photo, np.array([[30, 30], [370, 25], [399, 370], [45, 380]]), (240, 240, 240))
+    cv2.putText(photo, "RECEIPT", (80, 120), cv2.FONT_HERSHEY_SIMPLEX,
+                0.8, (0, 0, 0), 2, cv2.LINE_AA)
+    assert completeness(photo) == "complete"
+
+
 def test_quality_decision_handles_unknown_and_thresholds():
     complete = assess_image_quality(_receipt(), max_blur_score=100)
     assert complete["is_clear"] is True

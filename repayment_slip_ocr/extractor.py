@@ -3889,7 +3889,19 @@ def _pick_cdm_typed_near(idx: int, ordered, label_line, key: str) -> Optional[st
             score = (0, acct_boost, conf, -y_overlap, label_left - ox1)
         elif ox0 >= label_right - 20 and y_overlap > 0:
             # 同带右侧：TIME 竖拍真值常在这里，优先于「下方」
-            score = (0, acct_boost, conf, -y_overlap, ox0 - label_right)
+            if kn == "trace":
+                # Perspective tilt moves the printed value down/up as it runs
+                # across the page. Project the label baseline before comparing
+                # neighboring numeric rows; otherwise HHMM can win on confidence.
+                box = label_line.box
+                dx = box[1][0] - box[0][0]
+                slope = (box[1][1] - box[0][1]) / dx if abs(dx) > 1 else 0.0
+                slope = max(-0.25, min(0.25, slope))
+                expected_y = label_cy + slope * (ocx - label_cx)
+                row_distance = abs(ocy - expected_y) / max(ly1 - ly0, 1.0)
+                score = (0, acct_boost, row_distance, conf, ox0 - label_right)
+            else:
+                score = (0, acct_boost, conf, -y_overlap, ox0 - label_right)
         elif oy0 >= label_bottom - 20 and abs(ocx - label_cx) < 180:
             # TIME 的正下方常是 DATE 列误读，降权
             tier = 2 if kn == "time" else 1
@@ -5859,6 +5871,7 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
     # thresholds alone discard long, high-resolution amount and label boxes.
     if _is_ipay_receipt(lines) or _is_cash_deposit(lines):
         is_cdm = _is_cash_deposit(lines)
+        trace_anchors = [line for line in lines if _norm_label(line.text) == "trace"] if is_cdm else []
         def usable_near_horizontal_line(line):
             box = line.box
             width = max(point[0] for point in box) - min(point[0] for point in box)
@@ -5866,6 +5879,18 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
             # than nearby numbers; keep the broader tolerance to these labels.
             label = _norm_label(line.text)
             slope = 0.24 if is_cdm and label in {"notes", "depositamount"} else (0.12 if is_cdm else 0.07)
+            if is_cdm and re.fullmatch(r"\d{3,6}", line.text.strip()):
+                for anchor in trace_anchors:
+                    anchor_box = anchor.box
+                    anchor_width = anchor_box[1][0] - anchor_box[0][0]
+                    anchor_slope = (anchor_box[1][1] - anchor_box[0][1]) / anchor_width if abs(anchor_width) > 1 else 0.0
+                    anchor_slope = max(-0.25, min(0.25, anchor_slope))
+                    dx = _line_center_x(box) - _line_center_x(anchor_box)
+                    expected_y = _line_center_y(anchor_box) + anchor_slope * dx
+                    anchor_height = max(point[1] for point in anchor_box) - min(point[1] for point in anchor_box)
+                    if dx > 0 and abs(_line_center_y(box) - expected_y) <= max(40.0, anchor_height):
+                        slope = max(slope, 0.20)
+                        break
             return not _is_rotated_box(box) or (
                 abs(box[0][1] - box[1][1]) <= max(25.0, width * slope)
                 and abs(box[2][1] - box[3][1]) <= max(25.0, width * slope)

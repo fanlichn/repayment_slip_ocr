@@ -18,7 +18,7 @@ import numpy as np
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.config import get_settings
 from app.logging_setup import setup_logging
@@ -28,6 +28,7 @@ from app.preprocessing import (
     build_variants,
     load_image,
 )
+from app.url_fetch import UrlFetchError, fetch_image_bytes
 from app.stage_timing import (
     current_operation,
     operation,
@@ -48,6 +49,7 @@ from .extractor import (
     extract,
 )
 from .worker import OcrTimeout, OcrWorker
+from .image_quality import assess_image_quality
 
 setup_logging("repayment_ocr")
 
@@ -80,6 +82,11 @@ class Base64Request(BaseModel):
 
 class UrlRequest(BaseModel):
     image_url: str
+
+
+class ImageQualityRequest(BaseModel):
+    image_url: str
+    max_blur_score: float = Field(default=65.0, ge=0, le=100)
 
 
 def _structured_fallback(result) -> Dict[str, Any]:
@@ -2031,6 +2038,37 @@ def _recognize(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+def _image_quality_url_impl(image_url: str, max_blur_score: float) -> Dict[str, Any]:
+    settings = get_settings()
+    try:
+        with stage("image_download"):
+            buf = fetch_image_bytes(image_url, settings)
+    except UrlFetchError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if len(buf) > settings.max_upload_bytes:
+        raise HTTPException(status_code=413, detail="文件过大")
+    try:
+        with stage("image_decode", image_bytes=len(buf)):
+            img = load_image(buf)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无法解码图片") from exc
+    with stage("image_quality"):
+        return assess_image_quality(img, max_blur_score=max_blur_score)
+
+
+@app.post("/image_quality", response_model=Dict[str, Any])
+async def image_quality(req: ImageQualityRequest):
+    settings = get_settings()
+    with request_timing(settings.stage_timing_log, service="repayment", route="image_quality"):
+        try:
+            return await asyncio.wait_for(
+                run_in_threadpool(_image_quality_url_impl, req.image_url, req.max_blur_score),
+                timeout=_REQUEST_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            return JSONResponse(status_code=504, content={"success": False, "error": "图片质量检测超时"})
 
 
 async def _run_request(kind, payload, include_lines, deadline):

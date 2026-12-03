@@ -83,6 +83,36 @@ curl -X POST "http://localhost:8000/ocr_url" \
   -d '{"image_url": "https://lak-pic.oss-ap-southeast-1.aliyuncs.com/attachment/REPAY_PHOTO/xxx.jpg"}'
 ```
 
+### 3.5 POST /image_quality（图片质量检测）
+
+独立检查图片，不运行 OCR。可以在提交给 `/ocr_url` 之前调用。请求使用同样的图片 URL；可选的 `max_blur_score` 为模糊度阈值，范围 0～100，默认 65。
+
+```bash
+curl -X POST "http://localhost:8000/image_quality" \
+  -H "Content-Type: application/json" \
+  -d '{"image_url":"https://example.com/receipt.jpg","max_blur_score":65}'
+```
+
+示例返回（数值仅为示例）：
+
+```json
+{
+  "success": true,
+  "blur_score": 23.45,
+  "blur_threshold": 65.0,
+  "is_clear": true,
+  "completeness": "unknown",
+  "is_complete": null,
+  "needs_reupload": null
+}
+```
+
+`blur_score` 为整张原图的模糊度估计值，范围 0～100，越大表示越模糊；超过阈值时 `is_clear` 为 `false`。该分数根据灰度图的拉普拉斯方差计算，并按 `100 / (1 + 方差 / 100)` 转换；长边超过 1600 像素时先等比例缩小。默认阈值是经验值，建议根据实际样本调整。背景、噪声、纹理和截图内容都会影响它，它不是 OCR 准确率或经过校准的概率。
+
+`completeness` 有三个值：`complete` 表示检测到完整纸张轮廓，`incomplete` 表示检测到明显触及图片边缘的纸张轮廓，`unknown` 表示无法可靠判断（例如截图、轮廓不清晰或凭证铺满画面）。对应的 `is_complete` 分别为 `true`、`false`、`null`。轮廓完整不能保证所有文字都完整可读。
+
+`needs_reupload` 在模糊或检测到截断时为 `true`；清晰且检测到完整轮廓时为 `false`；清晰但完整度无法判断时为 `null`，需要结合业务进一步处理。检测失败、图片无法下载或解码时返回相应错误状态，不提供质量判断。
+
 ---
 
 ## 4. 返回格式

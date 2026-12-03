@@ -62,12 +62,15 @@ def test_quality_decision_handles_unknown_and_thresholds():
     complete = assess_image_quality(_receipt(), max_blur_score=100)
     assert complete["is_clear"] is True
     assert complete["is_complete"] is True
+    assert complete["completeness_score"] == 100
     assert complete["needs_reupload"] is False
     cropped = assess_image_quality(_receipt(cropped=True), max_blur_score=100)
     assert cropped["is_complete"] is False
+    assert cropped["completeness_score"] == 80
     assert cropped["needs_reupload"] is True
     screenshot = assess_image_quality(np.full((400, 600, 3), 255, dtype=np.uint8), max_blur_score=100)
     assert screenshot["is_complete"] is None
+    assert screenshot["completeness_score"] == 80
     assert screenshot["needs_reupload"] is None
     assert assess_image_quality(_receipt(), max_blur_score=0)["needs_reupload"] is True
 
@@ -84,6 +87,7 @@ def test_quality_endpoint_downloads_and_does_not_need_ocr(monkeypatch):
     )))
     assert result["success"] is True
     assert result["is_complete"] is True
+    assert result["completeness_score"] == 100
     assert result["is_clear"] is True
     assert result["needs_reupload"] is False
 

@@ -107,6 +107,9 @@ def completeness(img: np.ndarray) -> str:
 def assess_image_quality(img: np.ndarray, *, max_blur_score: float = 65.0) -> dict:
     score = blur_score(img)
     status = completeness(img)
+    # These are conservative reference levels, not a measured percentage of
+    # visible content. Unknown images must not be assigned a confident 100.
+    completeness_score = 100 if status == "complete" else 80
     clear = score <= max_blur_score
     complete = {"complete": True, "incomplete": False, "unknown": None}[status]
     needs_reupload = True if not clear or complete is False else (False if complete else None)
@@ -115,6 +118,7 @@ def assess_image_quality(img: np.ndarray, *, max_blur_score: float = 65.0) -> di
         "blur_score": score,
         "blur_threshold": max_blur_score,
         "is_clear": clear,
+        "completeness_score": completeness_score,
         "completeness": status,
         "is_complete": complete,
         "needs_reupload": needs_reupload,

@@ -101,6 +101,7 @@ curl -X POST "http://localhost:8000/image_quality" \
   "blur_score": 23.45,
   "blur_threshold": 65.0,
   "is_clear": true,
+  "completeness_score": 80,
   "completeness": "unknown",
   "is_complete": null,
   "needs_reupload": null
@@ -109,7 +110,9 @@ curl -X POST "http://localhost:8000/image_quality" \
 
 `blur_score` 为整张原图的模糊度估计值，范围 0～100，越大表示越模糊；超过阈值时 `is_clear` 为 `false`。该分数根据灰度图的拉普拉斯方差计算，并按 `100 / (1 + 方差 / 100)` 转换；长边超过 1600 像素时先等比例缩小。默认阈值是经验值，建议根据实际样本调整。背景、噪声、纹理和截图内容都会影响它，它不是 OCR 准确率或经过校准的概率。
 
-`completeness` 有三个值：`complete` 表示检测到相对完整的凭证区域，`incomplete` 表示检测到多行文字在图片边缘被截断，或明显的纸张边缘被裁切，`unknown` 表示无法可靠判断（例如轮廓不清晰或凭证铺满画面）。对应的 `is_complete` 分别为 `true`、`false`、`null`。该判断基于图像边缘和轮廓，并不识别文字内容；如果裁切位置恰好在空白处，或者轮廓被遮挡，可能无法发现缺失。判断为完整也不能保证所有字段都完整可读。
+`completeness_score` 是 0～100 的完整度参考分，当前按样本分为两档：检测到相对完整的凭证区域时为 100；检测到裁切或无法可靠判断时保守返回 80。它不是图片实际保留面积的百分比，80 也不表示恰好缺失 20%。
+
+为兼容已有调用方，同时保留 `completeness` 和 `is_complete`：`complete`/`true` 表示检测到相对完整的凭证区域；`incomplete`/`false` 表示检测到明显裁切；`unknown`/`null` 表示无法可靠判断。该判断基于图像边缘和轮廓，并不识别文字内容；如果裁切位置恰好在空白处，或者轮廓被遮挡，可能无法发现缺失。判断为完整也不能保证所有字段都完整可读。
 
 `needs_reupload` 在模糊或检测到截断时为 `true`；清晰且检测到完整轮廓时为 `false`；清晰但完整度无法判断时为 `null`，需要结合业务进一步处理。检测失败、图片无法下载或解码时返回相应错误状态，不提供质量判断。
 

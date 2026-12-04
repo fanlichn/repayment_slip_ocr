@@ -5174,7 +5174,66 @@ def _extract_nations_transaction_summary(lines, include_lines: bool) -> Repaymen
         fields["Amount"] = f"{amount:,.2f}"
     date = fields.get("Date", "")
     time_value = fields.get("Time", "")
-    dt = _parse_datetime(f"{date} {time_value}") if date and time_value else None
+    date_parsed = _parse_datetime(date)
+    if not date_parsed:
+        date_candidates = []
+        for anchor in lines:
+            if _norm_label(anchor.text) != "date":
+                continue
+            top = min(point[1] for point in anchor.box)
+            bottom = max(point[1] for point in anchor.box)
+            right = max(point[0] for point in anchor.box)
+            for line in lines:
+                text = line.text.strip()
+                if min(point[0] for point in line.box) < right - 10:
+                    continue
+                if max(top, min(p[1] for p in line.box)) >= min(bottom, max(p[1] for p in line.box)):
+                    continue
+                if re.search(r"\d\s*:\s*\d", text) or not _parse_datetime(text):
+                    continue
+                date_candidates.append((abs(_line_center_y(line.box) - _line_center_y(anchor.box)), line))
+        if date_candidates:
+            date = min(date_candidates, key=lambda candidate: candidate[0])[1].text.strip()
+            fields["Date"] = date
+            date_parsed = _parse_datetime(date)
+    # The receipt repeats the date and time below the transaction details.
+    # A watermark or a misplaced box can make the Date row pick up the fee;
+    # only use a valid footer timestamp after the detail rows as a fallback.
+    footer_dt = None
+    footer_date = None
+    anchor_ys = [
+        _line_center_y(line.box) for line in lines
+        if _norm_label(line.text) in {"referencenumber", "status", "description"}
+    ]
+    if anchor_ys:
+        footer_pattern = re.compile(
+            r"(?i)^\s*(\d{1,2}\s*-\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)"
+            r"\s*-\s*\d{4})\s+(\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?)\s*$"
+        )
+        for line in reversed(_sorted_by_y(lines)):
+            if _line_center_y(line.box) <= max(anchor_ys):
+                continue
+            match = footer_pattern.fullmatch(line.text)
+            if not match:
+                continue
+            candidate_date = re.sub(r"\s*-\s*", "-", match.group(1))
+            parsed = _parse_datetime(f"{candidate_date} {match.group(2)}")
+            if parsed:
+                footer_date, footer_dt = candidate_date, parsed
+                break
+    if not date_parsed:
+        fields.pop("Date", None)
+        if footer_dt:
+            fields["Date"] = footer_date
+            fields["Time"] = datetime.fromisoformat(footer_dt).strftime("%H:%M")
+            date, time_value = fields["Date"], fields["Time"]
+            date_parsed = _parse_datetime(date)
+    dt = _parse_datetime(f"{date} {time_value}") if date_parsed and time_value else None
+    if footer_dt and date_parsed and footer_dt[:10] == date_parsed[:10]:
+        # The footer includes AM/PM, which disambiguates a 12-hour Time row.
+        footer_time = datetime.fromisoformat(footer_dt)
+        if not dt or dt[11:16] == footer_dt[11:16] or time_value.lstrip("0") == footer_time.strftime("%I:%M").lstrip("0"):
+            dt = footer_dt
     if dt:
         fields["Date & Time"] = dt.replace("T", " ")
     reference = fields.get("Reference number")

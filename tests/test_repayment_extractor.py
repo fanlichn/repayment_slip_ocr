@@ -163,6 +163,51 @@ def test_nations_split_bank_logo_and_reversed_masked_account_ocr():
     assert result.fields["Reference number"] == "2632812112004990"
 
 
+def test_nations_date_uses_valid_footer_when_fee_overlaps_date_row():
+    lines = [
+        _lr("Nations", 500, 100, 750, 140),
+        _lr("TrustBank", 500, 145, 750, 185),
+        _lr("Transaction summary", 400, 200, 800, 240),
+        _lr("From account", 60, 300, 280, 340),
+        _lr("XXXXXXXX9246", 890, 300, 1140, 340),
+        _lr("To account", 60, 360, 280, 400),
+        _lr("1001096962", 950, 360, 1140, 400),
+        _lr("Service charge", 60, 420, 310, 460),
+        # The fee box overlaps the Date label, so the old row picker selects it.
+        _lr("LKR 25.00", 980, 420, 1140, 490),
+        _lr("Date", 60, 470, 160, 510),
+        _lr("Time", 60, 530, 160, 570),
+        _lr("10:36", 1050, 530, 1140, 570),
+        _lr("Reference number", 60, 590, 380, 630),
+        _lr("2633710121232299", 850, 590, 1140, 630),
+        _lr("Status", 60, 650, 170, 690),
+        _lr("Description", 60, 710, 260, 750),
+        _lr("03-Dec-2026 10:36 AM", 450, 900, 850, 940),
+    ]
+    result = extract(lines)
+    assert result.fields["Date"] == "03-Dec-2026"
+    assert result.fields["Time"] == "10:36"
+    assert result.fields["Date & Time"] == "2026-12-03 10:36:00"
+
+    # Prefer the valid Date row even if a stale footer has a different date.
+    direct_date = lines[:-1] + [
+        _lr("03-Dec-2026", 940, 485, 1140, 525, 0.7),
+        _lr("02-Dec-2026 10:36 AM", 450, 900, 850, 940),
+    ]
+    direct_result = extract(direct_date)
+    assert direct_result.fields["Date"] == "03-Dec-2026"
+    assert direct_result.fields["Date & Time"] == "2026-12-03 10:36:00"
+
+    # An unparseable date must not be reported when no valid footer is present.
+    without_footer = extract(lines[:-1])
+    assert "Date" not in without_footer.fields
+    assert "Date & Time" not in without_footer.fields
+
+    # An impossible footer date must not be accepted either.
+    invalid_footer = lines[:-1] + [_lr("31-Feb-2026 10:36 AM", 450, 900, 850, 940)]
+    assert "Date" not in extract(invalid_footer).fields
+
+
 def test_flash_receipt_parses_redundant_pm_and_account():
     from repayment_slip_ocr.extractor import _parse_datetime
 

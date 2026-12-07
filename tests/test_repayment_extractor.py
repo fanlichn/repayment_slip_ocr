@@ -362,6 +362,58 @@ def test_dfcc_receipt_parses_english_month_and_section_values():
     without_footer = [line for line in lines if line.text != "DFCC BANK"]
     assert not _is_dfcc_transfer_receipt(without_footer + [_lr("DFCC BANK", 350, 1450, 800, 1510)])
 
+
+def test_dfcc_transfer_with_obscured_title_and_multiline_sender():
+    from repayment_slip_ocr.extractor import _is_dfcc_transfer_receipt
+
+    lines = [
+        # A PDF viewer notification covers the receipt's title.
+        _lr("This is a scanned PDF. Perform OCR to make the document searchable", 20, 250, 1030, 450),
+        _lr("LKR 5,400.00", 310, 540, 780, 600),
+        _lr("Dec 04, 2026 03:10 PM", 345, 710, 760, 755),
+        _lr("From", 490, 950, 590, 990),
+        _lr("Udaha Kapurallage Chamindu.", 170, 1030, 910, 1080),
+        _lr("Ravees Bandara", 340, 1100, 740, 1145),
+        _lr("********5804", 405, 1190, 675, 1235),
+        _lr("To", 510, 1320, 570, 1360),
+        _lr("Lak Artha Pvt Ltd", 325, 1400, 755, 1450),
+        _lr("1001096962", 415, 1490, 660, 1535),
+        _lr("COMMERCIAL BANK", 340, 1575, 740, 1620),
+        _lr("Txn Ref: SYMF202612041510538643142", 145, 1800, 935, 1850),
+        _lr("Receiver Ref: raveesh bandara", 250, 1885, 850, 1930),
+        _lr("DFCC BANK", 430, 2170, 800, 2220),
+    ]
+    assert _is_dfcc_transfer_receipt(lines)
+    result = extract(lines)
+    assert result.bank == "dfcc"
+    assert result.fields["Amount"] == "LKR 5,400.00"
+    assert result.fields["Date & Time"] == "2026-12-04 15:10:00"
+    assert result.fields["Sender's Name"] == "Udaha Kapurallage Chamindu Ravees Bandara"
+    assert result.fields["Sender's Account"] == "********5804"
+    assert result.fields["Beneficiary Name"] == "Lak Artha Pvt Ltd"
+    assert result.fields["Beneficiary Account Number"] == "1001096962"
+    assert result.fields["Beneficiary Bank"] == "COMMERCIAL BANK"
+    assert result.fields["Txn Ref"] == "SYMF202612041510538643142"
+    assert result.fields["Receiver Ref"] == "raveesh bandara"
+    assert result.fields["Transaction Reference"] == "SYMF202612041510538643142"
+
+    # The viewer also crops the logo, which OCR can read as "FCC B^NK".
+    cropped_footer = [line for line in lines if line.text != "DFCC BANK"] + [
+        _lr("FCC B^NK", 430, 2170, 800, 2220)
+    ]
+    assert _is_dfcc_transfer_receipt(cropped_footer)
+    assert extract(cropped_footer).fields["Amount"] == "LKR 5,400.00"
+    assert not _is_dfcc_transfer_receipt([
+        line for line in cropped_footer if not line.text.startswith("Receiver Ref")
+    ])
+
+    # A receipt paying into DFCC does not establish that DFCC issued it.
+    beneficiary_dfcc = [
+        line for line in lines if line.text not in {"DFCC BANK", "COMMERCIAL BANK"}
+    ] + [_lr("DFCC BANK", 340, 1575, 740, 1620)]
+    assert not _is_dfcc_transfer_receipt(beneficiary_dfcc)
+
+
 def test_combank_digital_receipt_keeps_masked_account_and_empty_rows():
     from repayment_slip_ocr.main import _add_cdm_explicit_nulls, _is_cdm_result
 
@@ -665,6 +717,67 @@ def test_sampath_ambiguous_identifiers_are_not_guessed():
     assert "TRX ID" not in result.fields
     assert "REFNO" not in result.fields
     assert result.references.transaction_id is None
+
+
+def test_sampath_partially_obscured_receipt_keeps_readable_fields():
+    from repayment_slip_ocr.extractor import _is_sampath_cash_deposit
+
+    lines = [
+        _lr("Sampath Bank PLC", 600, 400, 1100, 460),
+        _lr("DATE", 180, 540, 350, 600),
+        _lr("30/11/2026", 450, 540, 820, 600),
+        _lr("TIME", 180, 620, 350, 680),
+        _lr("18:16:41", 450, 620, 800, 680),
+        _lr("ATM ID", 980, 540, 1200, 600),
+        _lr("TRX ID", 980, 620, 1200, 680),
+        _lr("777?30", 1400, 620, 1650, 680),
+        _lr("TRANSACTION", 180, 740, 640, 800),
+        _lr("CARDLESS DEI OSIT", 850, 740, 1550, 800),
+        _lr("CUSTOMER NAME", 180, 870, 700, 930),
+        _lr("ACCOUNT NUMBER", 180, 990, 760, 1050),
+        _lr("0009110040?", 850, 990, 1330, 1050),
+        _lr("CURRENCY", 180, 1130, 500, 1190),
+        _lr("DENOM", 580, 1130, 850, 1190),
+        _lr("COUNT", 900, 1130, 1100, 1190),
+        _lr("AMOUNT", 1200, 1130, 1500, 1190),
+        _lr("REMARK", 180, 1520, 470, 1580),
+        _lr("HARSHA", 590, 1520, 900, 1580),
+        _lr("TOTAL", 180, 1670, 430, 1730),
+        _lr("LKR 7,500.00", 590, 1670, 1040, 1730),
+        _lr("STATUS", 180, 1750, 440, 1810),
+        _lr("SUCCESS", 590, 1750, 850, 1810),
+        _lr("REFNO", 180, 1830, 440, 1890),
+        _lr("A002131120261130181620-?", 590, 1830, 1490, 1890),
+    ]
+    result = extract(lines)
+    assert result.success
+    assert result.bank == "sampath_bank"
+    assert result.fields["Date & Time"] == "2026-11-30 18:16:41"
+    assert result.fields["TOTAL"] == "7,500.00"
+    assert result.fields["REMARK"] == "HARSHA"
+    assert result.fields["STATUS"] == "SUCCESS"
+    for field in ("ACCOUNT NUMBER", "TRX ID", "REFNO"):
+        assert field not in result.fields
+
+    # OCR can omit the damaged characters instead of returning a question mark.
+    damaged_readings = [line for line in lines if line.text not in {
+        "ATM ID", "777?30", "0009110040?", "A002131120261130181620-?"
+    }] + [
+        _lr("ATM ID AOC1311", 980, 540, 1650, 600),
+        _lr("77730", 1400, 620, 1650, 680),
+        _lr("00091100400", 850, 990, 1330, 1050),
+        _lr("A002131120261130181620-C", 590, 1830, 1490, 1890),
+        _lr(": LAK ARTHA S. RVICES (P)", 850, 870, 1500, 930),
+    ]
+    damaged_result = extract(damaged_readings)
+    assert damaged_result.fields["TOTAL"] == "7,500.00"
+    for field in ("ATM ID", "ACCOUNT NUMBER", "TRX ID", "REFNO"):
+        assert field not in damaged_result.fields
+    assert "CUSTOMER NAME" not in damaged_result.fields
+
+    # Similar machine receipts must not be classified as Sampath by layout alone.
+    without_bank = [line for line in lines if line.text != "Sampath Bank PLC"]
+    assert not _is_sampath_cash_deposit(without_bank)
 
 
 def test_cdm_trace_digits_do_not_override_time():

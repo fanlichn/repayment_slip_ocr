@@ -5304,13 +5304,17 @@ def _is_dfcc_transfer_receipt(lines) -> bool:
         if re.search(r"(?i)\b(?:txn|receiver)\s*ref\b", line.text)
     ]
     footer_bank = any(
-        re.search(r"(?i)\bdfcc\s*bank\b", line.text)
+        re.search(r"(?i)\b(?:dfcc|fcc)\s*b[a^]nk\b", line.text)
         and reference_ys and _line_center_y(line.box) > min(reference_ys)
         for line in lines
     )
-    return bool(footer_bank) and bool(
-        re.search(r"\bfund\s+tran(?:sfer|ster)\s+receipt\b", text)
-    ) and {"from", "to"}.issubset(labels)
+    has_title = bool(re.search(r"\bfund\s+tran(?:sfer|ster)\s+receipt\b", text))
+    # The document viewer may cover the title; both reference labels together
+    # with a DFCC footer and the From/To sections still identify this layout.
+    has_reference_labels = bool(re.search(r"\btxn\s*ref\b", text)) and bool(
+        re.search(r"\breceiver\s*ref\b", text)
+    )
+    return bool(footer_bank) and (has_title or has_reference_labels) and {"from", "to"}.issubset(labels)
 
 
 def _extract_dfcc_transfer_receipt(lines, include_lines: bool) -> RepaymentResult:
@@ -5340,14 +5344,23 @@ def _extract_dfcc_transfer_receipt(lines, include_lines: bool) -> RepaymentResul
                  and _line_center_y(line.box) > to_y),
                 default=float("inf"),
             )
+            payer_name_rows = []
             for line in ordered:
                 text = line.text.strip()
                 y = _line_center_y(line.box)
                 if from_y + 5 < y < to_y - 5:
                     if payer_account is None and re.fullmatch(r"[*xX\s]+\d{2,}", text):
                         payer_account = re.sub(r"\s+", "", text)
-                    elif payer_name is None and _clean_person_or_org_name(text):
-                        payer_name = text
+                    elif payer_account is None and _clean_person_or_org_name(text):
+                        # Multiple OCR variants can produce the same name row.
+                        # Keep one candidate per overlapping visual line.
+                        top, bottom = min(p[1] for p in line.box), max(p[1] for p in line.box)
+                        existing = next((i for i, row in enumerate(payer_name_rows)
+                                         if max(top, row[0]) < min(bottom, row[1])), None)
+                        if existing is None:
+                            payer_name_rows.append((top, bottom, line))
+                        elif line.confidence > payer_name_rows[existing][2].confidence:
+                            payer_name_rows[existing] = (top, bottom, line)
                 elif to_y + 5 < y < end_y - 5:
                     if payee_account is None and re.fullmatch(r"\d{8,14}", text):
                         payee_account = text
@@ -5355,6 +5368,8 @@ def _extract_dfcc_transfer_receipt(lines, include_lines: bool) -> RepaymentResul
                         payee_bank = text
                     elif payee_name is None and _clean_person_or_org_name(text):
                         payee_name = text
+            if payer_name_rows:
+                payer_name = " ".join(row[2].text.strip(" .:") for row in sorted(payer_name_rows, key=lambda row: row[0]))
             if payer_name:
                 fields["From"] = payer_name
                 fields["Sender's Name"] = payer_name
@@ -5790,9 +5805,15 @@ def _extract_ndb_receipt(lines, include_lines: bool) -> RepaymentResult:
 
 def _is_sampath_cash_deposit(lines) -> bool:
     text = " ".join(line.text.lower() for line in lines)
-    return bool(re.search(r"\bsampath\s+bank\b", text)) and bool(
-        re.search(r"\bcardless\s+(?:cash\s+)?deposit\b", text)
-    )
+    if not re.search(r"\bsampath\s+bank\b", text):
+        return False
+    if re.search(r"\bcardless\s+(?:cash\s+)?deposit\b", text):
+        return True
+    # On a worn receipt the deposit word can be obscured. Require the bank,
+    # cardless transaction and several distinct ATM receipt labels together.
+    markers = (r"\btransaction\b", r"\batm\s*id\b", r"\btrx\s*id\b",
+               r"\btotal\b", r"\bstatus\b", r"\bremark\b")
+    return bool(re.search(r"\bcardless\b", text)) and sum(bool(re.search(p, text)) for p in markers) >= 4
 
 
 def _sampath_identifier_candidates(lines, label: str) -> dict[str, float]:
@@ -5897,6 +5918,20 @@ def _extract_sampath_cash_deposit(lines, include_lines: bool) -> RepaymentResult
         value = _match_label_value(lines, [key])
         if value:
             fields[key] = value
+    transaction = fields.get("TRANSACTION", "")
+    if not re.fullmatch(r"(?i)cardless\s+(?:cash\s+)?deposit", transaction.strip()):
+        fields.pop("TRANSACTION", None)
+    # A slanted receipt can make the reference line overlap the status row.
+    # Accept status values only when the text itself is a known status.
+    status_candidates = set()
+    for line in lines:
+        for value in (line.text.strip(), _value_after_label(line.text, "STATUS") or ""):
+            if re.fullmatch(r"(?i)success(?:ful)?|failed|pending", value):
+                status_candidates.add(value.upper())
+    if len(status_candidates) == 1:
+        fields["STATUS"] = status_candidates.pop()
+    else:
+        fields.pop("STATUS", None)
     for key in ("TRX ID", "REFNO"):
         candidates = _sampath_identifier_candidates(lines, key)
         if candidates:
@@ -5907,6 +5942,27 @@ def _extract_sampath_cash_deposit(lines, include_lines: bool) -> RepaymentResult
                 fields.pop(key, None)
             else:
                 fields[key] = identifier
+        else:
+            fields.pop(key, None)
+
+    account = fields.get("ACCOUNT NUMBER", "").strip()
+    if account and not re.fullmatch(r"\d{8,20}", account):
+        fields.pop("ACCOUNT NUMBER", None)
+    atm_id = fields.get("ATM ID", "").strip()
+    if atm_id and not re.fullmatch(r"(?i)[a-z0-9]{6,}", atm_id):
+        fields.pop("ATM ID", None)
+
+    # A damaged transaction line accompanied by both a malformed ATM ID and
+    # an unreadable reference suffix indicates the identifier column is worn.
+    # Do not present the remaining partial digits as complete identifiers.
+    damaged_identifiers = bool(
+        not re.search(r"(?i)\bcardless\s+(?:cash\s+)?deposit\b", " ".join(line.text for line in lines))
+        and atm_id and not re.fullmatch(r"(?i)A\d{7}", atm_id)
+        and re.search(r"-[A-Za-z]$", fields.get("REFNO", ""))
+    )
+    if damaged_identifiers:
+        for key in ("ATM ID", "TRX ID", "ACCOUNT NUMBER", "REFNO"):
+            fields.pop(key, None)
 
     # Prefer a syntactically complete clock time over a higher-confidence OCR
     # variant that joined minutes and seconds (e.g. 15:1856).
@@ -5936,6 +5992,11 @@ def _extract_sampath_cash_deposit(lines, include_lines: bool) -> RepaymentResult
             if continuations:
                 name += max(continuations, key=lambda line: line.confidence).text.strip()
         fields["CUSTOMER NAME"] = name
+
+    # In this worn layout, isolated letter fragments indicate that the name
+    # was interrupted as well; don't present the damaged text as a full name.
+    if damaged_identifiers and re.search(r"(?i)\b[a-z]\.\s+[a-z]{2,}", fields.get("CUSTOMER NAME", "")):
+        fields.pop("CUSTOMER NAME", None)
 
     amount = _parse_money(fields.get("TOTAL", ""))
     recovered = _sampath_recover_corroborated_total(lines, fields.get("TOTAL", ""))

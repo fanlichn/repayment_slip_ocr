@@ -56,6 +56,57 @@ def test_cdb_self_receipt_ignores_watermark_and_preserves_masked_account():
     assert result.fields["Transaction Reference"] == "CEFT/6966265018151929"
     assert result.fee == 25.0
 
+def test_combank_eslip_cash_deposit_extracts_each_receipt_row():
+    lines = [
+        _lr("e-Slip Cash Deposit", 400, 380, 875, 430),
+        _lr("COMMERCIAL BANK", 925, 390, 1200, 430),
+        _lr("Bank Sequence Number", 105, 560, 400, 590),
+        _lr("134400244000100063", 565, 560, 850, 590),
+        _lr("Depositor's Name", 105, 605, 340, 635),
+        _lr("Radika Harshani", 565, 605, 800, 635),
+        _lr("Deposit Amount", 105, 650, 320, 680),
+        _lr("4,070.00", 565, 650, 680, 680),
+        _lr("Account Currency", 105, 695, 340, 725),
+        _lr("LKR", 565, 695, 625, 725),
+        _lr("Account holder's Name", 105, 740, 410, 770),
+        _lr("LAK ARTHA SERVICES (PVT) LTD", 565, 740, 980, 770),
+        _lr("Account Number", 105, 785, 330, 815),
+        _lr("1001096962", 565, 785, 725, 815),
+        _lr("Account Narration/Reference", 105, 830, 470, 860),
+        _lr("Cash Deposit", 565, 830, 740, 860),
+        _lr("Transaction Date/Time", 105, 875, 390, 905),
+        _lr("Dec 4, 2026 01:44 PM", 565, 875, 850, 905),
+        _lr("Status", 105, 920, 210, 950),
+        _lr("Completed", 565, 920, 710, 950),
+        _lr("Cyber Receipt Reference: eSlip-BLZ57Q", 75, 1130, 450, 1155),
+        _lr("Created at Dec 4, 2026 01:45 PM", 75, 1180, 440, 1205),
+    ]
+    result = extract(lines)
+    assert result.success
+    assert result.bank == "commercial_bank"
+    assert result.fields["Bank Sequence Number"] == "134400244000100063"
+    assert result.fields["Depositor's Name"] == "Radika Harshani"
+    assert result.fields["Deposit Amount"] == "4,070.00"
+    assert result.fields["Account Currency"] == "LKR"
+    assert result.fields["Account holder's Name"] == "LAK ARTHA SERVICES (PVT) LTD"
+    assert result.fields["Account Number"] == "1001096962"
+    assert result.fields["Account Narration/Reference"] == "Cash Deposit"
+    assert result.fields["Remarks"] == "Cash Deposit"
+    assert result.fields["Transaction Date/Time"] == "2026-12-04 13:44:00"
+    assert result.fields["Status"] == "Completed"
+    assert result.amount == 4070.0
+    assert result.status == "success"
+
+    # Empty fields must stay empty rather than taking the next row or a footer.
+    missing_values = {
+        "Radika Harshani", "1001096962", "Cash Deposit", "Completed",
+        "Dec 4, 2026 01:44 PM",
+    }
+    incomplete = extract([line for line in lines if line.text not in missing_values])
+    for field in ("Depositor's Name", "Account Number", "Account Narration/Reference", "Remarks", "Status", "Transaction Date/Time"):
+        assert not incomplete.fields.get(field)
+
+
 def test_combank_qplus_date_with_joined_day_year_and_time():
     from repayment_slip_ocr.extractor import _parse_datetime
 
@@ -123,6 +174,46 @@ def test_combank_qplus_reads_table_and_preserves_both_masked_accounts():
     assert result.amount == 500.0 and result.fee == 25.0
     no_valid_date = [line for line in lines if line.text != "Thu Nov 19 2026 17:43"]
     assert "Date & Time" not in extract(no_valid_date).fields
+
+def test_combank_qplus_transfered_from_variant_preserves_account_roles():
+    from repayment_slip_ocr.extractor import _is_combank_qplus_receipt
+
+    lines = [
+        _lr("ComBank Q+ Digital Receipt", 240, 733, 840, 770),
+        _lr("Reference ID", 152, 817, 275, 838),
+        _lr("633707306647", 640, 817, 800, 838),
+        _lr("Date", 152, 851, 205, 872),
+        _lr("Thu Dec 3 2026 13:16", 640, 851, 870, 872),
+        _lr("Recipient's Bank", 152, 885, 325, 906),
+        _lr("Commercial Bank", 640, 885, 820, 906),
+        _lr("Account No", 152, 919, 275, 940),
+        _lr("XXXXXX6962", 640, 919, 770, 940),
+        _lr("Bill Amount", 152, 953, 280, 974),
+        _lr("15,800.00LKR", 640, 953, 800, 974),
+        _lr("Transaction Fee", 152, 987, 315, 1008),
+        _lr("25.00 LKR", 640, 987, 760, 1008),
+        _lr("Transaction Status", 152, 1021, 350, 1042),
+        _lr("Success", 640, 1021, 730, 1042),
+        _lr("Transfered From", 152, 1055, 325, 1076),
+        _lr("421689XXXXXX3365", 640, 1055, 850, 1076),
+    ]
+    assert _is_combank_qplus_receipt(lines)
+    result = extract(lines)
+    assert result.success and result.bank == "commercial_bank"
+    assert result.fields["Date & Time"] == "2026-12-03 13:16:00"
+    assert result.fields["Transaction Reference"] == "633707306647"
+    assert result.fields["Account No"] == "XXXXXX6962"
+    assert result.fields["Beneficiary Account Number"] == "XXXXXX6962"
+    assert result.fields["Transferred From"] == "421689XXXXXX3365"
+    assert result.payer.account == "421689XXXXXX3365"
+    assert result.payee.account == "XXXXXX6962"
+    assert result.amount == 15800.0 and result.fee == 25.0
+    assert result.status == "success"
+
+    # A generic digital receipt with similar labels must not be classified as Q+.
+    unrelated = [_lr("Digital Payment Receipt", 240, 733, 840, 770)] + lines[1:]
+    assert not _is_combank_qplus_receipt(unrelated)
+
 
 def test_nations_split_bank_logo_and_reversed_masked_account_ocr():
     lines = [

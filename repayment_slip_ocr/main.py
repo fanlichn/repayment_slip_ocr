@@ -1660,15 +1660,19 @@ def _is_unsupported_paper_deposit_form(lines: List[OcrLine]) -> bool:
     """Identify counter deposit forms, not ATM or electronic deposit receipts."""
     normalized = [re.sub(r"[^a-z0-9]", "", line.text.lower()) for line in lines]
     has_title = any("depositslip" in text or "cashcreditslip" in text for text in normalized)
-    if not has_title:
-        return False
     form_features = (
         any("nameofaccountholder" in text for text in normalized),
         any("chequeno" in text or "checkno" in text for text in normalized),
         sum(bool(re.fullmatch(r"(?:20|50|100|200|500|1000|2000|5000)x", text)) for text in normalized) >= 2,
         any("nameandaddressofthedepositor" in text for text in normalized),
     )
-    return sum(form_features) >= 2
+    if has_title and sum(form_features) >= 2:
+        return True
+    # The title may be cut off. Require the distinctive counter-form heading
+    # and two independent form features rather than a generic deposit label.
+    has_deposit_by = any("depositbyaccountholder" in text for text in normalized)
+    has_funds_purpose = any("purposeandsourceoffunds" in text for text in normalized)
+    return has_deposit_by and sum((form_features[0], form_features[2], form_features[3], has_funds_purpose)) >= 2
 
 
 def _sideways_cdm_rotation(lines: List[OcrLine], image_width: int) -> Optional[int]:

@@ -53,6 +53,51 @@ def test_paper_form_detection_requires_multiple_form_features():
     ))
 
 
+@pytest.mark.parametrize("include_lines", [False, True])
+def test_commercial_counter_form_without_title_returns_only_false(monkeypatch, include_lines):
+    def line(text):
+        return OcrLine(text=text, confidence=0.95, box=[[0, 0], [100, 0], [100, 10], [0, 10]])
+
+    class FakeEngine:
+        calls = 0
+
+        def recognize(self, image):
+            self.calls += 1
+            return [line(text) for text in (
+                "COMMERCIAL BANK", "DEPOSIT BY - ACCOUNT HOLDER",
+                "NAME AND ADDRESS OF THE DEPOSITOR", "PURPOSE AND SOURCE OF FUNDS",
+                "CURRENT ACCOUNT - CASH DEPOSIT", "LKR 500.00",
+            )]
+
+    engine = FakeEngine()
+    monkeypatch.setattr(main, "_engine", engine)
+    monkeypatch.setattr(main, "load_image", lambda buf: np.zeros((10, 10, 3), dtype=np.uint8))
+    monkeypatch.setattr(main, "build_variants", lambda *args, **kwargs: [
+        {"name": "color", "img": None}, {"name": "enhanced", "img": None},
+    ])
+    monkeypatch.setattr(main, "_extract_timed", lambda *args, **kwargs: pytest.fail("must not extract fields"))
+
+    assert main._recognize_impl(b"image", include_lines=include_lines) == {"success": False}
+    assert engine.calls == 1
+
+
+def test_counter_form_missing_title_does_not_reject_electronic_receipts():
+    def lines(*texts):
+        return [OcrLine(text=text, confidence=0.95, box=[[0, 0], [100, 0], [100, 10], [0, 10]]) for text in texts]
+
+    assert not main._is_unsupported_paper_deposit_form(lines(
+        "COMMERCIAL BANK", "e-Slip Cash Deposit", "Account holder's Name",
+        "Account Number", "Deposit Amount", "Status", "Completed",
+    ))
+    assert not main._is_unsupported_paper_deposit_form(lines(
+        "COMMERCIAL BANK", "CARDLESS DEPOSIT", "CUSTOMER NAME",
+        "SOURCE OF FUNDS: UNKNOWN", "NOTES", "VALUE", "AMOUNT",
+    ))
+    assert not main._is_unsupported_paper_deposit_form(lines(
+        "COMMERCIAL BANK", "DEPOSIT BY - ACCOUNT HOLDER", "Transaction Successful",
+    ))
+
+
 def test_unrecognized_bank_does_not_block_generic_result(monkeypatch):
     image = np.zeros((10, 10, 3), dtype=np.uint8)
     monkeypatch.setattr(main, "load_image", lambda buf: image)

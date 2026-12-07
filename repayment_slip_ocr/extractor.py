@@ -5095,16 +5095,20 @@ def _is_combank_qplus_receipt(lines) -> bool:
     text = " ".join(line.text.lower() for line in lines)
     labels = {_norm_label(line.text) for line in lines}
     return bool(re.search(r"\bcom\s*bank\s*q[+*]?\s*digital\s+receipt\b", text)) and {
-        "referenceid", "billamount", "transactionfee", "transferredfrom"
-    }.issubset(labels)
+        "referenceid", "billamount", "transactionfee"
+    }.issubset(labels) and bool(labels & {"transferredfrom", "transferedfrom"})
 
 
 def _extract_combank_qplus_receipt(lines, include_lines: bool) -> RepaymentResult:
     labels = (
         "Reference ID", "Date", "Recipient's Bank", "Account No", "Recipient's Name",
-        "Bill Amount", "Transaction Fee", "Transaction Status", "Purpose", "Transferred From",
+        "Bill Amount", "Transaction Fee", "Transaction Status", "Purpose", "Transferred From", "Transfered From",
     )
     fields = _receipt_row_values(lines, labels)
+    # Some Q+ receipts print "Transfered" with a single r.
+    alternate_sender = fields.pop("Transfered From", None)
+    if alternate_sender and not fields.get("Transferred From"):
+        fields["Transferred From"] = alternate_sender
     # OCR variants on the same date row can disagree; choose a parseable value.
     date_anchors = [line for line in lines if _norm_label(line.text) == "date"]
     date_candidates = []
@@ -5374,6 +5378,77 @@ def _extract_dfcc_transfer_receipt(lines, include_lines: bool) -> RepaymentResul
         payee=PartyOut(name=payee_name, account=payee_account, bank=payee_bank),
         amount=amount, fee=fee, total_debit=total, datetime=dt,
         references=ReferencesOut(transaction_id=reference, receiver_ref=fields.get("Receiver Ref")),
+        fields=fields,
+        lines=[OcrLineOut(text=l.text, confidence=l.confidence, box=l.box) for l in lines] if include_lines else [],
+    )
+
+
+def _is_combank_eslip_cash_deposit(lines) -> bool:
+    text = " ".join(line.text for line in lines)
+    labels = {_norm_label(line.text) for line in lines}
+    return bool(
+        re.search(r"(?i)\be\s*[-–]?\s*slip\s+cash\s+deposit\b", text)
+        and re.search(r"(?i)\bcommercial\s*bank\b", text)
+        and len(labels & {"banksequencenumber", "depositorsname", "accountnarrationreference"}) >= 2
+    )
+
+
+def _extract_combank_eslip_cash_deposit(lines, include_lines: bool) -> RepaymentResult:
+    labels = (
+        "Bank Sequence Number", "Depositor's Name", "Deposit Amount", "Account Currency",
+        "Account holder's Name", "Account Number", "Account Narration/Reference",
+        "Transaction Date/Time", "Status",
+    )
+    fields = _receipt_row_values(lines, labels)
+    # Some engines join the label and its value into one OCR line.
+    for line in lines:
+        for label in labels:
+            if label in fields:
+                continue
+            value = _value_after_label(line.text, label)
+            if value and not _looks_like_label_text(value):
+                fields[label] = value
+
+    sequence = re.sub(r"\s+", "", fields.get("Bank Sequence Number", ""))
+    if re.fullmatch(r"\d{6,}", sequence):
+        fields["Bank Sequence Number"] = sequence
+    else:
+        fields.pop("Bank Sequence Number", None)
+        sequence = None
+    account = re.sub(r"\s+", "", fields.get("Account Number", ""))
+    if re.fullmatch(r"[\d*xX]{6,}", account):
+        fields["Account Number"] = account
+    else:
+        fields.pop("Account Number", None)
+        account = None
+    amount = _parse_money(fields.get("Deposit Amount", ""))
+    if amount is None or amount >= 50_000_000:
+        fields.pop("Deposit Amount", None)
+        amount = None
+    else:
+        fields["Deposit Amount"] = f"{amount:,.2f}"
+    dt = _parse_datetime(fields.get("Transaction Date/Time", ""))
+    if dt:
+        fields["Transaction Date/Time"] = dt.replace("T", " ")
+    else:
+        fields.pop("Transaction Date/Time", None)
+    status = fields.get("Status", "")
+    if not re.fullmatch(r"(?i)completed|successful|success|failed|declined|pending", status):
+        fields.pop("Status", None)
+        status = ""
+    narration = fields.get("Account Narration/Reference")
+    if narration and _norm_label(narration) not in {"reference", "narration", "accountnarrationreference"}:
+        fields["Remarks"] = narration
+    else:
+        fields.pop("Account Narration/Reference", None)
+        narration = None
+    return RepaymentResult(
+        success=bool(amount is not None or account or sequence),
+        doc_type="e_receipt", bank="commercial_bank", status=_detect_status(status),
+        payer=PartyOut(name=fields.get("Depositor's Name")),
+        payee=PartyOut(name=fields.get("Account holder's Name"), account=account),
+        amount=amount, datetime=dt,
+        references=ReferencesOut(bank_reference_number=sequence, remarks=narration),
         fields=fields,
         lines=[OcrLineOut(text=l.text, confidence=l.confidence, box=l.box) for l in lines] if include_lines else [],
     )
@@ -5914,6 +5989,8 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
         return _extract_flash_transfer_receipt(lines, include_lines)
     if _is_dfcc_transfer_receipt(lines):
         return _extract_dfcc_transfer_receipt(lines, include_lines)
+    if _is_combank_eslip_cash_deposit(lines):
+        return _extract_combank_eslip_cash_deposit(lines, include_lines)
     if _is_combank_digital_deposit(lines):
         return _extract_combank_digital_deposit(lines, include_lines)
     if _is_dialog_pay_receipt(lines):

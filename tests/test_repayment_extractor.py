@@ -1061,6 +1061,73 @@ def test_cdm_field_labels():
     assert "MOBILE NO." not in r.fields
 
 
+def test_cdm_skewed_receipt_retains_full_rows_and_empty_narration():
+    """A receipt tilted across the image must use the same row geometry throughout."""
+    def skewed(text, x, y, width, height=48, conf=0.98):
+        slope = 0.18
+        return OcrLine(text=text, confidence=conf, box=[
+            [x, y + slope * x],
+            [x + width, y + slope * (x + width)],
+            [x + width, y + slope * (x + width) + height],
+            [x, y + slope * x + height],
+        ])
+
+    lines = [
+        skewed("COMMERCIAL BANK OF CEYLON PLC", 850, 1000, 800),
+        skewed("NATTANDI-CRM2 BR", 1000, 1080, 450),
+        skewed("DATE", 750, 1210, 100),
+        skewed("TIME", 1050, 1210, 100),
+        skewed("TERMINAL ID", 1340, 1210, 240),
+        skewed("04/12/26", 750, 1265, 200),
+        skewed("13:56", 1050, 1265, 120),
+        skewed("RNATTAN2HT", 1340, 1265, 240),
+        skewed("TRACE", 720, 1360, 140),
+        skewed("8302", 1050, 1360, 100),
+        skewed("TRANSACTION : CARDLESS DEPOSIT", 700, 1480, 800),
+        skewed("ACCOUNT NUMBER: 1001096962", 694, 1616, 660),
+        skewed("CUSTOMER NAME :LAK ARTHA SERVICES", 677, 1719, 831),
+        skewed("NARRATION:", 650, 1840, 280),
+        skewed("MOBILE NO. :", 620, 1960, 260),
+        skewed("SOURCE OF FUNDS:UNKNOWN", 600, 2060, 600),
+        skewed("NOTES", 560, 2180, 130),
+        skewed("VALUE", 800, 2180, 140),
+        skewed("AMOUNT", 1350, 2180, 160),
+        skewed("3", 670, 2290, 35),
+        skewed("LKR 1,000.00", 780, 2290, 330),
+        skewed("3,000.00", 1280, 2290, 200),
+        skewed("DEPOSIT AMOUNT:", 520, 2400, 390),
+        skewed("LKR", 1000, 2400, 90),
+        skewed("3.000.00", 1260, 2400, 220),
+        skewed("TRANSACTION STATUS : SUCCESSFUL", 580, 2510, 850),
+    ]
+
+    result = extract(lines)
+    assert result.bank == "commercial_bank"
+    assert result.fields["DATE"].startswith("2026-12-04")
+    assert result.fields["TIME"] == "13:56"
+    assert result.fields["TRACE"] == "8302"
+    assert result.fields["ACCOUNT NUMBER"] == "1001096962"
+    assert result.fields["CUSTOMER NAME"] == "LAK ARTHA SERVICES"
+    assert result.amount == 3000.0
+    assert result.fields["DEPOSIT AMOUNT"].replace("LKR", "").strip() == "3,000.00"
+    assert result.fields["TRANSACTION STATUS"] == "SUCCESSFUL"
+    assert not result.fields.get("NARRATION")
+    assert not result.fields.get("Remarks")
+
+    joined_count = [line for line in lines if line.text not in {"3", "LKR 1,000.00"}] + [
+        skewed("3LKR1.000.00", 670, 2290, 440)
+    ]
+    joined_result = extract(joined_count)
+    assert joined_result.fields.get("NOTES") in (None, "3")
+    assert joined_result.fields["DEPOSIT AMOUNT"].replace("LKR", "").strip() == "3,000.00"
+
+    # Public OCR coordinates must still refer to the unmodified source image.
+    with_lines = extract(lines, include_lines=True)
+    original = next(line for line in lines if line.text.startswith("ACCOUNT NUMBER:"))
+    returned = next(line for line in with_lines.lines if line.text == original.text)
+    assert returned.box == original.box
+
+
 def test_cdm_real_ocr_field_labels():
     """CDM 凭条真实 OCR：ACC0UNT(0→O)、DEPOSIT AMOUNT 拆分 LKR+金额、面额表 AMOUNT 干扰。"""
     lines = [

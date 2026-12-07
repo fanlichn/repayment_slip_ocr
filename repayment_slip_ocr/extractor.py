@@ -7,6 +7,7 @@ Pan Asia Bank / BOC Flex / Commercial Bank）标签措辞不同，故使用多�
 """
 from __future__ import annotations
 
+import copy
 import re
 import statistics
 from collections import Counter
@@ -109,6 +110,32 @@ def _line_center_y(box) -> float:
 def _line_center_x(box) -> float:
     xs = [p[0] for p in box]
     return sum(xs) / len(xs)
+
+
+def _cdm_skew_slope(lines) -> float:
+    """Estimate receipt text slope from several independent CDM labels."""
+    categories = {}
+    for line in lines:
+        match = re.search(r"(?i)account\s*number|customer\s*name|narration|source\s*of\s*funds|deposit\s*amount|transaction\s*status|terminal\s*id", line.text)
+        if not match:
+            continue
+        box = line.box
+        dx = box[1][0] - box[0][0]
+        if dx < 100 or float(getattr(line, "confidence", 0.0) or 0.0) < 0.8:
+            continue
+        slope = (box[1][1] - box[0][1]) / dx
+        if abs(slope) <= 0.3:
+            category = re.sub(r"\s+", "", match.group(0).lower())
+            categories.setdefault(category, []).append(slope)
+    if len(categories) < 3:
+        return 0.0
+    slopes = [statistics.median(values) for values in categories.values()]
+    median = statistics.median(slopes)
+    if not 0.08 <= abs(median) <= 0.25:
+        return 0.0
+    if sum(abs(value - median) <= 0.035 for value in slopes) < 3:
+        return 0.0
+    return median
 
 
 def _is_rotated_box(box) -> bool:
@@ -1698,6 +1725,7 @@ def _find_deposit_breakdown(lines, total_amount: Optional[float] = None) -> List
 def _reliable_explicit_cdm_deposit_amount(lines) -> Optional[float]:
     """只取 DEPOSIT AMOUNT 同行右侧、带小数格式的明确总额证据。"""
     ordered = _sorted_by_y(lines)
+    slope = _cdm_skew_slope(lines)
     for label in ordered:
         norm = _norm_label(label.text)
         if "depositamount" not in norm:
@@ -1711,7 +1739,8 @@ def _reliable_explicit_cdm_deposit_amount(lines) -> Optional[float]:
                 continue
             if min(p[0] for p in other.box) < label_right - 20:
                 continue
-            dy = abs(_line_center_y(other.box) - label_cy)
+            expected_y = label_cy + slope * (_line_center_x(other.box) - _line_center_x(label.box))
+            dy = abs(_line_center_y(other.box) - expected_y)
             if dy > max(45.0, label_h * 1.4):
                 continue
             if not re.search(r"[.,]\s*\d{2}\b", other.text):
@@ -6064,6 +6093,19 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
         return _extract_ndb_receipt(lines, include_lines)
     if _is_sampath_cash_deposit(lines):
         return _extract_sampath_cash_deposit(lines, include_lines)
+    original_boxes = {}
+    if _is_cash_deposit(lines) and re.search(
+        r"(?i)commercial\s*bank", " ".join(line.text for line in lines)
+    ):
+        slope = _cdm_skew_slope(lines)
+        if slope:
+            corrected = []
+            for line in lines:
+                adjusted = copy.copy(line)
+                adjusted.box = [[x, y - slope * x] for x, y in line.box]
+                original_boxes[id(adjusted)] = line.box
+                corrected.append(adjusted)
+            lines = corrected
     # Photographed receipts can have a small perspective tilt. Absolute pixel
     # thresholds alone discard long, high-resolution amount and label boxes.
     if _is_ipay_receipt(lines) or _is_cash_deposit(lines):
@@ -6454,6 +6496,30 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
             cur_br = fields.get("BRANCH")
             if not cur_br or _branch_quality(branch) > _branch_quality(str(cur_br)):
                 fields["BRANCH"] = branch
+        if deposit_breakdown and original_boxes:
+            verified_rows = []
+            for row in deposit_breakdown:
+                if abs(row.quantity * row.denomination - row.amount) <= 0.01:
+                    verified_rows.append(row)
+                    continue
+                # Sometimes OCR joins the count to LKR (e.g. 3LKR1,000.00).
+                # Recover it only when the same row and total both corroborate it.
+                candidates = set()
+                if len(deposit_breakdown) == 1 and amount is not None and abs(row.amount - amount) <= 0.01:
+                    for line in lines:
+                        match = re.fullmatch(r"(?i)\s*(\d{1,3})\s*LKR\s*([\d,.]+)\s*", line.text)
+                        if not match:
+                            continue
+                        qty = int(match.group(1))
+                        denomination = _parse_money(match.group(2))
+                        if denomination == row.denomination and abs(qty * denomination - row.amount) <= 0.01:
+                            candidates.add(qty)
+                if len(candidates) == 1:
+                    verified_rows.append(DenominationOut(denomination=row.denomination, quantity=candidates.pop(), amount=row.amount))
+            deposit_breakdown = verified_rows
+            if not deposit_breakdown:
+                for key in ("NOTES", "VALUE", "AMOUNT"):
+                    fields.pop(key, None)
         if deposit_breakdown:
             # 保持现有扁平 API；多行用稳定的 " | " 分隔，不丢失任一纸币行。
             fields["NOTES"] = " | ".join(str(row.quantity) for row in deposit_breakdown)
@@ -6628,5 +6694,5 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
         terminal_id=terminal_id,
         trace_no=trace_no,
         warnings=warnings,
-        lines=[OcrLineOut(text=l.text, confidence=l.confidence, box=l.box) for l in lines] if include_lines else [],
+        lines=[OcrLineOut(text=l.text, confidence=l.confidence, box=original_boxes.get(id(l), l.box)) for l in lines] if include_lines else [],
     )

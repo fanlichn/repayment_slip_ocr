@@ -215,6 +215,58 @@ def test_combank_qplus_transfered_from_variant_preserves_account_roles():
     assert not _is_combank_qplus_receipt(unrelated)
 
 
+def test_frimi_transaction_summary_reads_recipient_reference_and_masked_sender():
+    from repayment_slip_ocr.extractor import _is_frimi_transaction_summary
+
+    lines = [
+        _lr("FriMi", 500, 624, 691, 707),
+        _lr("By Nations Trust Bank", 500, 730, 695, 756),
+        _lr("Transaction summary", 436, 778, 762, 820),
+        _lr("Amount", 545, 847, 658, 878),
+        _lr("LKR 15,500.00", 450, 883, 750, 939),
+        _lr("From account", 72, 1025, 254, 1056),
+        _lr("X98XXXXXXXX", 914, 1025, 1131, 1056, 0.90),
+        _lr("To", 72, 1128, 104, 1156),
+        _lr("1001096962", 969, 1125, 1131, 1156),
+        _lr("To account name", 72, 1231, 297, 1258),
+        _lr("Lak Artha PVT LTD", 862, 1231, 1131, 1258),
+        _lr("Bank name", 70, 1322, 220, 1367),
+        _lr("Commercial Bank PLC", 822, 1331, 1134, 1367),
+        _lr("Service charge", 70, 1430, 266, 1467),
+        _lr("LKR 25.00", 989, 1436, 1131, 1467),
+        _lr("Date", 68, 1525, 146, 1577),
+        _lr("07 Dec 2026", 966, 1539, 1131, 1570),
+        _lr("Time", 66, 1632, 146, 1679),
+        _lr("14:14", 1050, 1632, 1135, 1679),
+        _lr("Reference", 68, 1736, 203, 1781),
+        _lr("2634102120484180", 871, 1739, 1128, 1778),
+        _lr("Status", 66, 1845, 159, 1884),
+        _lr("Success", 1005, 1838, 1134, 1887),
+        _lr("Description", 67, 1944, 228, 1990),
+        _lr("Royal gem", 979, 1944, 1134, 1990),
+    ]
+    assert _is_frimi_transaction_summary(lines)
+    result = extract(lines)
+    assert result.bank == "ntb"
+    assert "From account" not in result.fields
+    assert result.fields["To"] == "1001096962"
+    assert result.fields["Bank name"] == "Commercial Bank PLC"
+    assert result.fields["Reference"] == "2634102120484180"
+    assert result.fields["Payment Reference"] == "2634102120484180"
+    assert result.fields["Date & Time"] == "2026-12-07 14:14:00"
+    assert result.fields["Amount"] == "LKR 15,500.00"
+    assert result.fields["Remarks"] == "Royal gem"
+    assert result.fee == 25.0
+    corrected = lines + [
+        _lr("xxxxxxx8603", 914, 1025, 1131, 1056, 0.956),
+        _lr("xxxxxxxx8603", 914, 1025, 1131, 1056, 0.913),
+    ]
+    assert extract(corrected).fields["From account"] == "XXXXXXXX8603"
+    conflicting = corrected + [_lr("xxxxxxxx8608", 914, 1025, 1131, 1056, 0.95)]
+    assert "From account" not in extract(conflicting).fields
+    assert not _is_frimi_transaction_summary([line for line in lines if line.text != "FriMi"])
+
+
 def test_nations_split_bank_logo_and_reversed_masked_account_ocr():
     lines = [
         _lr("Nations", 500, 620, 750, 675),
@@ -3145,6 +3197,199 @@ def test_peoples_pay_sinhala_positional_fields():
     assert r.fields["Fee Amount (LKR)"] == "25.00"
     assert r.fields["Total debit amount (LKR)"] == "5,075.00"
     assert r.fields["Date & Time"] == "2026-10-30 14:17:13"
+
+
+def test_peoples_pay_remarks_skip_duplicate_hint_lines():
+    from repayment_slip_ocr.extractor import _extract_remarks, _looks_like_remarks_hint
+
+    assert _looks_like_remarks_hint("Remarks-Max16 characters")
+    for value in ("QDDA4Y, 891032072V", "ketheswary 907313689v", "December 1"):
+        lines = [
+            _lr("People's Bank", 50, 100, 250, 130),
+            _lr("Pay to", 50, 200, 180, 230),
+            _lr("Amount (LKR)", 50, 300, 250, 330),
+            _lr("1,000.00", 500, 300, 650, 330),
+            _lr("Trace No", 50, 400, 200, 430),
+            _lr("Remarks - Max 16 characters", 50, 500, 500, 530),
+            _lr("Remarks-Max16 characters", 52, 504, 498, 534),
+            _lr(value, 50, 560, 420, 590),
+        ]
+        assert _extract_remarks(lines) == value
+        assert extract(lines).fields["Remarks"] == value
+    assert _extract_remarks(lines[:-1]) is None
+    assert not extract(lines[:-1]).fields.get("Remarks")
+
+
+def test_peoples_pay_sinhala_name_below_currency_and_trace():
+    lines = [
+        _lr("rs32s86n m6 am", 100, 100, 600, 145),
+        _lr("People's Bank", 700, 300, 1000, 345),
+        _lr("195200*******22", 700, 370, 1000, 415),
+        _lr("LKR", 900, 440, 1000, 485),
+        _lr("HT NILANTHI", 700, 510, 1000, 555),
+        _lr("Lak Artha Pvt Ltd", 600, 700, 1000, 745),
+        _lr("Commercial Bank PLC", 600, 770, 1000, 815),
+        _lr("1001096962", 700, 840, 1000, 885),
+        _lr("5,050.00", 750, 1050, 1000, 1095),
+        _lr("25.00", 850, 1120, 1000, 1165),
+        _lr("5,075.00", 750, 1190, 1000, 1235),
+        _lr("2026-12-01 10:10:00", 650, 1400, 1000, 1445),
+        _lr("2026120100116914", 650, 1500, 1000, 1545),
+    ]
+    result = extract(lines)
+    assert result.payer.name == "HT NILANTHI"
+    assert result.fields["Payer Name"] == "HT NILANTHI"
+    assert result.payer.account == "195200*******22"
+    assert result.fields["Trace No"] == "2026120100116914"
+    assert result.trace_no == "2026120100116914"
+    from repayment_slip_ocr.extractor import _extract_peoples_pay_positional
+    _, _, no_date_fields = _extract_peoples_pay_positional(
+        [line for line in lines if line.text != "2026-12-01 10:10:00"]
+    )
+    assert "Trace No" not in no_date_fields
+
+
+def test_peoples_web_interbank_transfer_fields():
+    rows = [
+        ("INTERBANK FUND TRANSFER", None),
+        ("digital.peoplesbank.lk", None),
+        ("Reference Number", "2026120100116914"),
+        ("From Account", "LKR 018-2-001-1-0039684"),
+        ("Payment Option", "LANKAPAY - ONLINE"),
+        ("Beneficiary Account Bank", "Commercial Bank PLC"),
+        ("Beneficiary Account Branch", "Colombo"),
+        ("Beneficiary Account Number", "1001096962"),
+        ("Beneficiary Account Name", "Lak artha"),
+        ("Transfer Amount", "LKR 2,211.00"),
+        ("Transaction Date &Time", "01/12/2026 10:32:00"),
+        ("Debit Amount", "LKR 2,211.00"),
+        ("Total Debit Amount", "LKR 2,236.00"),
+        ("Remarks", "December 1"),
+        ("Fee and Charges", None),
+        ("Lankapay", "LKR 25.00"),
+        ("Total", "LKR 25.00"),
+    ]
+    lines = []
+    for index, (label, value) in enumerate(rows):
+        y = 100 + index * 90
+        lines.append(_lr(label, 50, y, 450, y + 25))
+        if value:
+            lines.append(_lr(value, 50, y + 35, 500, y + 60))
+    result = extract(lines)
+    assert result.bank == "peoples_bank"
+    assert result.fields["From Account"] == "LKR 018-2-001-1-0039684"
+    assert result.payer.account == "LKR 018-2-001-1-0039684"
+    assert result.payee.name == "Lak artha"
+    assert result.payee.account == "1001096962"
+    assert result.payee.bank == "Commercial Bank PLC"
+    assert (result.amount, result.fee, result.total_debit) == (2211.0, 25.0, 2236.0)
+    assert result.datetime == "2026-12-01T10:32:00"
+    assert result.fields["Reference Number"] == "2026120100116914"
+    assert result.fields["Remarks"] == "December 1"
+    incomplete = extract([line for line in lines if line.text not in {"Lak artha", "LKR 25.00"}])
+    assert not incomplete.payee.name
+    assert incomplete.fee is None
+
+
+def test_peoples_leasing_touch_preserves_sections_and_timestamp():
+    from repayment_slip_ocr.extractor import _find_datetime
+    rows = [
+        "PEOPLE'S LEASING", "TOUCH", "PAYMENT CONFIRMATION",
+        "Reference ID: PLC123456789", "Processed On: 03/12/2026 | 13:54:26",
+        "Debited From", "Account Holder: Jane Silva", "Bank: People's Bank",
+        "Account No: 123456789", "Currency: LKR", "Settled To",
+        "Account/Card Holder: Lak Artha", "Issuing Bank: Commercial Bank PLC",
+        "Account/Card No: 1001096962", "Transaction Breakdown",
+        "Transaction Amount: LKR 6,100.00", "Service Charge: LKR 25.00",
+        "Total Debited: LKR 6,125.00", "Payment Note: repayment",
+    ]
+    lines = [_lr(text, 50, 100 + i * 70, 900, 145 + i * 70) for i, text in enumerate(rows)]
+    result = extract(lines)
+    assert result.bank == "peoples_leasing"
+    assert result.datetime == "2026-12-03T13:54:26"
+    assert result.payer.name == "Jane Silva"
+    assert result.payer.account == "123456789"
+    assert result.payee.account == "1001096962"
+    assert result.payee.bank == "Commercial Bank PLC"
+    assert (result.amount, result.fee, result.total_debit) == (6100.0, 25.0, 6125.0)
+    assert result.fields["Reference ID"] == "PLC123456789"
+    assert result.fields["Remarks"] == "repayment"
+    assert _find_datetime([_lr("Processed On: 03/12/2026 | 13:54:26", 50, 100, 900, 145)]) == "2026-12-03T13:54:26"
+
+
+def test_peoples_bank_email_keeps_reference_and_masked_account_distinct():
+    rows = [
+        "Greetings from People's Bank",
+        "The following Interbank Transfer to your account is successful:",
+        "Transfer Date : 03/12/2026",
+        "Reference No. : REF123456",
+        "From : Jane Silva",
+        "To Account No. : 1**962",
+        "Amount : LKR 5,000.00",
+        "Payment Mode : LANKAPAY",
+        "Bank Name : Commercial Bank PLC",
+        "Remark : 198502504877",
+    ]
+    lines = [_lr(text, 50, 100 + i * 70, 950, 145 + i * 70) for i, text in enumerate(rows)]
+    result = extract(lines)
+    assert result.bank == "peoples_bank"
+    assert result.payer.name == "Jane Silva"
+    assert result.payee.account == "1**962"
+    assert result.payee.bank == "Commercial Bank PLC"
+    assert result.fields["Reference No."] == "REF123456"
+    assert result.fields["Remark"] == "198502504877"
+    assert result.fields["Remarks"] == "198502504877"
+    assert result.amount == 5000.0
+
+
+def test_money_normalization_currency_and_peoples_pay_missing_total():
+    from repayment_slip_ocr.extractor import _normalize_money_fields
+
+    fields = _normalize_money_fields({
+        "Amount": "11.225.00", "Debit Amount": "LKR6.125.00", "Account Currency": "LRR",
+    })
+    assert fields == {"Amount": "11,225.00", "Debit Amount": "LKR 6,125.00", "Account Currency": "LKR"}
+    lines = [
+        _lr("People's Bank", 50, 100, 250, 130),
+        _lr("Pay to", 50, 200, 180, 230),
+        _lr("Amount (LKR)", 50, 300, 250, 330),
+        _lr("6,100.00", 500, 300, 650, 330),
+        _lr("Fee Amount (LKR)", 50, 400, 300, 430),
+        _lr("25.00", 500, 400, 650, 430),
+        _lr("Trace No", 50, 500, 200, 530),
+    ]
+    result = extract(lines)
+    assert result.fields["Total debit amount (LKR)"] == "6,125.00"
+    assert result.total_debit == 6125.0
+    account_lines = [
+        _lr("People's Bank", 50, 100, 250, 130),
+        _lr("Pay from", 50, 200, 180, 230),
+        _lr("Account Currency", 50, 300, 300, 330),
+        _lr("LRR", 500, 300, 650, 330),
+        _lr("Pay to", 50, 400, 180, 430),
+        _lr("Amount (LKR)", 50, 500, 300, 530),
+        _lr("6,100.00", 500, 500, 650, 530),
+    ]
+    assert extract(account_lines).fields["Account Currency"] == "LKR"
+
+
+def test_peoples_otp_from_account_does_not_consume_following_name():
+    lines = [
+        _lr("PEOPLE'S BANK", 50, 100, 400, 130),
+        _lr("One Time Transfer", 50, 150, 400, 180),
+        _lr("ACKNOWLEDGEMENT", 50, 200, 400, 230),
+        _lr("From Account", 50, 300, 400, 330),
+        _lr("LKR 228-2-001-6-0028780", 50, 340, 480, 370),
+        _lr("MM GEETHANJAYA HASAN", 50, 375, 480, 405),
+        _lr("Beneficiary Account Number", 50, 440, 500, 470),
+        _lr("1001096962", 50, 480, 300, 510),
+        _lr("Transfer Amount", 50, 550, 400, 580),
+        _lr("LKR 1,000.00", 50, 590, 400, 620),
+    ]
+    result = extract(lines)
+    assert result.fields["From Account"] == "LKR 228-2-001-6-0028780"
+    assert result.payer.account == "LKR 228-2-001-6-0028780"
+    assert result.payer.name == "MM GEETHANJAYA HASAN"
 
 
 def test_union_ubgo_fund_transfer_receipt():

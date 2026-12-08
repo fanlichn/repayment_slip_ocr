@@ -1551,6 +1551,7 @@ def _find_datetime(lines) -> Optional[str]:
     # 会被 `\d{1,2}/...` 吃成 "26/10/30 14:21:53" → 2030-10-26。
     datetime_pats = [
         r"(?<!\d)\d{4}[/-]\d{1,2}[/-]\d{1,2}[ T]\s*\d{1,2}:\d{2}(?::\d{2})?",
+        r"(?<!\d)\d{1,2}[/-]\d{1,2}[/-]\d{4}\s*\|\s*\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?",
         r"(?<!\d)\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\s*[,\s]?\s*\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?",
         r"(?<!\d)\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\s+\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?",
         r"(?<!\d)\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}\s+\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?",
@@ -1644,7 +1645,7 @@ _REMARKS_LABEL_SET = set(_REMARKS_LABELS)
 def _looks_like_remarks_hint(value: str) -> bool:
     """某些回执把备注占位写成 "Remarks - Max N characters"，需当作标签残留而非值。"""
     v = value.lower().strip(" .:：-–")
-    return bool(re.fullmatch(r"max\s*\d+\s*(characters?|chars?)\b.*", v))
+    return bool(re.fullmatch(r"(?:remarks?\s*[-–:]?\s*)?max\s*\d+\s*(characters?|chars?)\b.*", v))
 
 
 def _extract_remarks(lines) -> Optional[str]:
@@ -1660,10 +1661,12 @@ def _extract_remarks(lines) -> Optional[str]:
         t = ln.text.strip().strip(":：. ").lower()
         if not (t.startswith("remark") or t in _REMARKS_LABEL_SET):
             continue
-        side = _value_to_right(i, ordered, ln)
+        eligible = [other for other in ordered if other is ln or not _looks_like_remarks_hint(other.text)]
+        current = eligible.index(ln)
+        side = _value_to_right(current, eligible, ln)
         if side and not _looks_like_remarks_hint(side) and not _looks_like_label_text(side):
             return side
-        below = _value_below(i, ordered, ln)
+        below = _value_below(current, eligible, ln)
         if below and not _looks_like_remarks_hint(below) and not _looks_like_label_text(below):
             return below
     return None
@@ -2112,7 +2115,12 @@ def _normalize_money_text(value: str) -> str:
     """OCR 常把金额小数点误读成冒号（如 "2,500:00"），还原为 "2,500.00"。"""
     if not value:
         return value
-    return re.sub(r"(\d):(\d{1,2})(?!\d)", r"\1.\2", value)
+    value = re.sub(r"(\d):(\d{1,2})(?!\d)", r"\1.\2", value)
+    match = re.fullmatch(r"(?i)\s*(LKR)?\s*(\d{1,3}(?:\.\d{3})+)\.(\d{2})\s*", value)
+    if match:
+        currency, integer, decimals = match.groups()
+        return f"{'LKR ' if currency else ''}{integer.replace('.', ',')}.{decimals}"
+    return value
 
 
 def _normalize_money_fields(fields: dict) -> dict:
@@ -2121,6 +2129,8 @@ def _normalize_money_fields(fields: dict) -> dict:
         kl = k.lower()
         if any(w in kl for w in ("amount", "fee", "total", "debit", "charge")):
             fields[k] = _normalize_money_text(fields[k])
+        if "currency" in kl and str(fields[k]).strip().upper() in {"LRR", "LKR"}:
+            fields[k] = "LKR"
     return fields
 
 
@@ -2225,6 +2235,7 @@ _BANK_MARKERS = [
     ("ntb", ("nations trust", "nationstrust")),
     # Union Bank UBgo：须抢在 commercial_bank 之前（收款行常为 Commercial Bank）
     ("union_bank", ("unionbank", "union bank of colombo", "ubgo", "ubgp", "ubgo trnx")),
+    ("peoples_leasing", ("people's leasing", "peoples leasing")),
     ("peoples_bank", ("peoplespay", "people's pay", "people's bank", "people's")),
     ("commercial_bank", ("cardless deposit", "combank", "transfer within", "e-receipt", "bank reference number", "sender's account number", "beneficiary notified", "cash credit slip")),
     ("boc", ("bank of ceylon", "boc flex", "boc smartpay", "boc")),
@@ -2568,6 +2579,8 @@ def _is_peoples_pay_layout(lines) -> bool:
 
 def _detect_bank(lines) -> Optional[str]:
     full = " ".join(ln.text for ln in lines).lower()
+    if re.search(r"\bpeople'?s\s+leasing\b", full):
+        return "peoples_leasing"
     # 抢在 "people's bank" 之前：该版式底部会显示付款来源银行（如 People's Bank）。
     if _is_boc_smartpay(lines) or _is_boc_app(lines):
         return "boc"
@@ -2699,13 +2712,46 @@ def _extract_peoples_pay_positional(lines) -> tuple[PartyOut, PartyOut, dict]:
 
     if peoples_ln is not None:
         py = _line_center_y(peoples_ln.box)
-        for ln in reversed([x for x in ordered if _line_center_y(x.box) < py - 5]):
+        limit_y = _line_center_y(commercial_ln.box) if commercial_ln is not None else py + 500
+        # The payee's name normally sits immediately above the destination
+        # bank. Do not mistake it for the last line of the payer card.
+        recipient_names = [
+            ln for ln in ordered if py + 5 < _line_center_y(ln.box) < limit_y - 5
+            and _looks_like_lak_artha_name(ln.text)
+        ]
+        if not recipient_names and commercial_ln is not None:
+            name_lines = [
+                ln for ln in ordered if py + 5 < _line_center_y(ln.box) < limit_y - 5
+                and re.fullmatch(r"[A-Za-z][A-Za-z .'-]+", ln.text.strip())
+                and _clean_person_or_org_name(ln.text)
+            ]
+            # A name immediately above the destination bank is its holder,
+            # even when it is not the usual beneficiary.
+            if name_lines and limit_y - _line_center_y(name_lines[-1].box) <= 180:
+                recipient_names = [name_lines[-1]]
+        payer_end = min((_line_center_y(ln.box) for ln in recipient_names), default=limit_y)
+        for ln in ordered:
+            y = _line_center_y(ln.box)
+            if not py + 5 < y < payer_end - 5:
+                continue
+            text = ln.text.strip()
+            if not re.fullmatch(r"[A-Za-z][A-Za-z .'-]+", text):
+                continue
             name = _clean_person_or_org_name(ln.text)
             if name:
                 payer.name = name
                 fields["Payer Name"] = name
                 break
-        limit_y = _line_center_y(commercial_ln.box) if commercial_ln is not None else py + 500
+        if not payer.name:
+            for ln in reversed([x for x in ordered if _line_center_y(x.box) < py - 5]):
+                text = ln.text.strip()
+                if not re.fullmatch(r"[A-Za-z][A-Za-z .'-]+", text):
+                    continue
+                name = _clean_person_or_org_name(text)
+                if name:
+                    payer.name = name
+                    fields["Payer Name"] = name
+                    break
         for ln in ordered:
             y = _line_center_y(ln.box)
             if y <= py + 5 or y >= limit_y:
@@ -2714,7 +2760,7 @@ def _extract_peoples_pay_positional(lines) -> tuple[PartyOut, PartyOut, dict]:
             if acc and not payer.account:
                 payer.account = acc
                 fields["Payer Account No"] = acc
-            if ln.text.strip().upper() == "LKR":
+            if ln.text.strip().upper() in {"LKR", "LRR"}:
                 fields["Account Currency"] = "LKR"
 
     if commercial_ln is not None:
@@ -2764,6 +2810,21 @@ def _extract_peoples_pay_positional(lines) -> tuple[PartyOut, PartyOut, dict]:
     elif len(picked) >= 2:
         fields["Total debit amount (LKR)"] = f"{picked[0][1] + picked[1][1]:,.2f}"
 
+    date_lines = [
+        ln for ln in ordered
+        if re.search(r"\d{1,2}:\d{2}", ln.text)
+        and _parse_datetime(ln.text.strip())
+    ]
+    if date_lines:
+        date_y = max(_line_center_y(ln.box) for ln in date_lines)
+        traces = {
+            match.group()
+            for ln in ordered if _line_center_y(ln.box) > date_y
+            for match in re.finditer(r"(?<!\d)20\d{14}(?!\d)", ln.text)
+        }
+        if len(traces) == 1:
+            fields["Trace No"] = traces.pop()
+
     payer.account_prefix, payer.account_last4 = _derive_account_parts(payer.account)
     payee.account_prefix, payee.account_last4 = _derive_account_parts(payee.account)
     return payer, payee, fields
@@ -2805,7 +2866,7 @@ def _extract_peoples_bank_parties(lines) -> tuple[PartyOut, PartyOut]:
     # 僧伽罗语版：英文分区/标签缺失时按锚点位置兜底（勿污染 OTP 等其它 People's 版式）
     if _is_peoples_pay_sinhala_layout(lines):
         pos_payer, pos_payee, _ = _extract_peoples_pay_positional(lines)
-        if not payer.name:
+        if pos_payer.name:
             payer.name = pos_payer.name
         if not payer.account:
             payer.account = pos_payer.account
@@ -4951,6 +5012,14 @@ def _build_peoples_pay_fields(lines, payer, payee) -> dict:
             if k == "Payer Bank" and fields.get("Payer Bank", "").upper() in {"PLC", "BANK", "LTD"}:
                 fields["Payer Bank"] = v
 
+    if fields.get("Account Currency", "").strip().upper() == "LRR":
+        fields["Account Currency"] = "LKR"
+    if not fields.get("Total debit amount (LKR)"):
+        transfer = _parse_money(fields.get("Amount (LKR)", ""))
+        charge = _parse_money(fields.get("Fee Amount (LKR)", ""))
+        if transfer is not None and charge is not None:
+            fields["Total debit amount (LKR)"] = f"{transfer + charge:,.2f}"
+
     return fields
 
 
@@ -5234,6 +5303,96 @@ def _extract_combank_qplus_receipt(lines, include_lines: bool) -> RepaymentResul
         payee=PartyOut(name=fields.get("Recipient's Name"), account=account, bank=fields.get("Recipient's Bank")),
         amount=amount, fee=fee, datetime=dt,
         references=ReferencesOut(transaction_id=reference),
+        fields=fields,
+        lines=[OcrLineOut(text=l.text, confidence=l.confidence, box=l.box) for l in lines] if include_lines else [],
+    )
+
+
+def _is_frimi_transaction_summary(lines) -> bool:
+    labels = {_norm_label(line.text) for line in lines}
+    has_logo = any(re.search(r"(?i)\bfrimi\b", line.text) for line in lines)
+    return has_logo and {"transactionsummary", "fromaccount", "to", "bankname"}.issubset(labels)
+
+
+def _extract_frimi_transaction_summary(lines, include_lines: bool) -> RepaymentResult:
+    labels = (
+        "From account", "To", "To account name", "Bank name", "Service charge",
+        "Date", "Time", "Reference", "Status", "Description",
+    )
+    fields = _receipt_row_values(lines, labels)
+    # Paddle can return the mask in reverse or mix letters and digits. Only
+    # accept the printed masked-prefix form from the actual From account row.
+    masked = []
+    for anchor in lines:
+        if _norm_label(anchor.text) != "fromaccount":
+            continue
+        right = max(p[0] for p in anchor.box)
+        top, bottom = min(p[1] for p in anchor.box), max(p[1] for p in anchor.box)
+        for line in lines:
+            if min(p[0] for p in line.box) < right:
+                continue
+            if max(top, min(p[1] for p in line.box)) >= min(bottom, max(p[1] for p in line.box)):
+                continue
+            value = re.sub(r"\s+", "", line.text).upper()
+            if re.fullmatch(r"[*X]{2,}\d{2,}", value):
+                masked.append((line.confidence, value))
+    if masked:
+        confidence, best = max(masked)
+        suffix = re.search(r"\d+$", best).group()
+        close = [value for score, value in masked
+                 if score >= confidence - 0.05 and value.endswith(suffix)]
+        competing = {
+            re.search(r"\d+$", value).group()
+            for score, value in masked if score >= confidence - 0.02
+        }
+        if len(competing) == 1:
+            fields["From account"] = max(close, key=len)
+        else:
+            fields.pop("From account", None)
+    else:
+        fields.pop("From account", None)
+
+    account = re.sub(r"\s+", "", fields.get("To", ""))
+    if re.fullmatch(r"(?i)[\d*x]{6,20}", account):
+        fields["To"] = account
+        fields["To account"] = account
+        fields["Beneficiary Account Number"] = account
+    else:
+        fields.pop("To", None)
+        account = None
+    reference = re.sub(r"\s+", "", fields.get("Reference", ""))
+    if re.fullmatch(r"[A-Za-z0-9-]{6,}", reference) and re.search(r"\d", reference):
+        fields["Reference"] = reference
+        fields["Payment Reference"] = reference
+        fields["Transaction Reference"] = reference
+    else:
+        fields.pop("Reference", None)
+        reference = None
+    amount, fee, total = _extract_amounts(lines)
+    service_fee = _parse_money(fields.get("Service charge", ""))
+    if service_fee is not None:
+        fee = service_fee
+    if amount is not None:
+        fields["Amount"] = f"LKR {amount:,.2f}"
+    date = fields.get("Date", "")
+    parsed_date = _parse_datetime(date)
+    dt = _parse_datetime(f"{date} {fields.get('Time', '')}") if parsed_date and fields.get("Time") else None
+    if parsed_date:
+        fields["Date"] = parsed_date.replace("T", " ")
+    else:
+        fields.pop("Date", None)
+    if dt:
+        fields["Date & Time"] = dt.replace("T", " ")
+    if fields.get("Description"):
+        fields["Remarks"] = fields["Description"]
+    return RepaymentResult(
+        success=bool(amount is not None or account),
+        doc_type="fund_transfer_receipt", bank="ntb",
+        status=_detect_status(fields.get("Status", "")),
+        payer=PartyOut(account=fields.get("From account")),
+        payee=PartyOut(name=fields.get("To account name"), account=account, bank=fields.get("Bank name")),
+        amount=amount, fee=fee, total_debit=total, datetime=dt,
+        references=ReferencesOut(bank_reference_number=reference, remarks=fields.get("Description")),
         fields=fields,
         lines=[OcrLineOut(text=l.text, confidence=l.confidence, box=l.box) for l in lines] if include_lines else [],
     )
@@ -6117,13 +6276,190 @@ def _extract_sampath_cash_deposit(lines, include_lines: bool) -> RepaymentResult
     )
 
 
+def _receipt_label_fields(lines, labels) -> dict:
+    """Extract a single value per label without joining adjacent field rows."""
+    ordered = _sorted_by_y(lines)
+    wanted = {_norm_label(label): label for label in labels}
+    anchors = [line for line in ordered if _norm_label(line.text.strip(" :：")) in wanted]
+    fields = {}
+    for anchor in anchors:
+        key = wanted[_norm_label(anchor.text.strip(" :："))]
+        if key in fields:
+            continue
+        right = max(point[0] for point in anchor.box)
+        top, bottom = min(p[1] for p in anchor.box), max(p[1] for p in anchor.box)
+        ay = _line_center_y(anchor.box)
+        following_labels = [_line_center_y(line.box) for line in anchors if _line_center_y(line.box) > ay + 5]
+        next_label = min(following_labels, default=float("inf"))
+        same_row, below = [], []
+        for line in ordered:
+            if line is anchor or line in anchors:
+                continue
+            value = line.text.strip()
+            if not value or _looks_like_label_text(value) or _looks_like_remarks_hint(value):
+                continue
+            x0 = min(p[0] for p in line.box)
+            y0, y1 = min(p[1] for p in line.box), max(p[1] for p in line.box)
+            cy = _line_center_y(line.box)
+            overlap = min(bottom, y1) - max(top, y0)
+            if x0 >= right - 10 and overlap > 0:
+                same_row.append((abs(cy - ay), -line.confidence, value))
+            elif ay + 4 < cy < next_label - 2 and cy - ay <= 180:
+                dx = abs(x0 - min(p[0] for p in anchor.box))
+                if dx <= max(180, right - min(p[0] for p in anchor.box)):
+                    below.append((cy - ay, dx, -line.confidence, value))
+        if same_row:
+            fields[key] = min(same_row)[-1]
+        elif below:
+            fields[key] = min(below)[-1]
+
+    # Some OCR engines emit the label and value together on one line.
+    for line in ordered:
+        normalized = _norm_label(line.text)
+        for label in sorted(labels, key=len, reverse=True):
+            if label in fields or not normalized.startswith(_norm_label(label)):
+                continue
+            if label == "Lankapay" and not re.match(r"(?i)^\s*lankapay\s*(?::|LKR|\d)", line.text):
+                continue
+            value = _value_after_label(line.text, label.rstrip("."))
+            if value and not _looks_like_label_text(value) and not _looks_like_remarks_hint(value):
+                fields[label] = value
+                break
+    return _normalize_money_fields(fields)
+
+
+def _is_peoples_web_transfer(lines) -> bool:
+    text = " ".join(line.text.lower() for line in lines)
+    return "interbank fund transfer" in text and (
+        "digital.peoplesbank.lk" in text or "people's bank" in text or "peoples bank" in text
+    ) and "beneficiary account" in text
+
+
+def _is_peoples_bank_email(lines) -> bool:
+    text = " ".join(line.text.lower() for line in lines)
+    return ("greetings from people's bank" in text or "greetings from peoples bank" in text
+            or "interbank transfer to your account" in text)
+
+
+def _is_peoples_leasing_touch(lines) -> bool:
+    text = " ".join(line.text.lower() for line in lines)
+    return bool(re.search(r"\bpeople'?s\s+leasing\b", text)) and (
+        "touch" in text or "payment confirmation" in text
+    )
+
+
+def _receipt_result(lines, fields, *, bank, payer, payee, amount, fee, total, dt, reference, remarks, include_lines):
+    if dt:
+        fields["Date & Time"] = dt.replace("T", " ")
+    if reference:
+        fields["Payment Reference"] = reference
+        fields["Transaction Reference"] = reference
+    if remarks:
+        fields["Remarks"] = remarks
+    return RepaymentResult(
+        success=bool(amount is not None or payee.account or reference),
+        doc_type="fund_transfer_receipt", bank=bank,
+        status=_detect_status(" ".join(line.text for line in lines)),
+        payer=payer, payee=payee, amount=amount, fee=fee, total_debit=total, datetime=dt,
+        references=ReferencesOut(bank_reference_number=reference, remarks=remarks),
+        fields=fields,
+        lines=[OcrLineOut(text=line.text, confidence=line.confidence, box=line.box) for line in lines] if include_lines else [],
+    )
+
+
+def _extract_peoples_web_transfer(lines, include_lines):
+    labels = (
+        "Reference Number", "From Account", "Payment Option", "Beneficiary Account Bank",
+        "Beneficiary Account Branch", "Beneficiary Account Number", "Beneficiary Account Name",
+        "Transfer Amount", "Transaction Date &Time", "Debit Amount", "Total Debit Amount",
+        "Remarks", "Fee and Charges", "Fee & Charges", "Lankapay", "Total",
+    )
+    fields = _receipt_label_fields(lines, labels)
+    fee = None
+    for key in ("Lankapay", "Fee and Charges", "Fee & Charges"):
+        value = fields.get(key, "")
+        if re.search(r"\d[.,]\d{2}", value):
+            fee = _parse_money(value)
+            break
+    # "Total" may refer to the fee section only when it appears beneath its heading.
+    if fee is None:
+        heading = [_line_center_y(line.box) for line in lines
+                   if _norm_label(line.text) in {"feeandcharges", "feecharges"}]
+        if heading:
+            fee_fields = _receipt_label_fields(
+                [line for line in lines if _line_center_y(line.box) > min(heading)], ("Lankapay", "Total")
+            )
+            value = fee_fields.get("Lankapay") or fee_fields.get("Total") or ""
+            if re.search(r"\d[.,]\d{2}", value):
+                fee = _parse_money(value)
+    if fee is not None:
+        fields["Fee and Charges"] = f"LKR {fee:,.2f}"
+    amount = _parse_money(fields.get("Transfer Amount", ""))
+    total = _parse_money(fields.get("Total Debit Amount", ""))
+    dt = _parse_datetime(fields.get("Transaction Date &Time", ""))
+    return _receipt_result(
+        lines, fields, bank="peoples_bank",
+        payer=PartyOut(account=fields.get("From Account")),
+        payee=PartyOut(name=fields.get("Beneficiary Account Name"),
+                       account=fields.get("Beneficiary Account Number"),
+                       bank=fields.get("Beneficiary Account Bank")),
+        amount=amount, fee=fee, total=total, dt=dt, reference=fields.get("Reference Number"),
+        remarks=fields.get("Remarks"), include_lines=include_lines,
+    )
+
+
+def _extract_peoples_leasing_touch(lines, include_lines):
+    labels = (
+        "Reference ID", "Processed On", "Debited From", "Account Holder", "Bank",
+        "Account No", "Currency", "Settled To", "Account/Card Holder", "Issuing Bank",
+        "Account/Card No", "Transaction Breakdown", "Transaction Amount", "Service Charge",
+        "Total Debited", "Payment Note",
+    )
+    fields = _receipt_label_fields(lines, labels)
+    amount = _parse_money(fields.get("Transaction Amount", ""))
+    fee = _parse_money(fields.get("Service Charge", ""))
+    total = _parse_money(fields.get("Total Debited", ""))
+    dt = _parse_datetime(fields.get("Processed On", ""))
+    return _receipt_result(
+        lines, fields, bank="peoples_leasing",
+        payer=PartyOut(name=fields.get("Account Holder"), bank=fields.get("Bank"), account=fields.get("Account No")),
+        payee=PartyOut(name=fields.get("Account/Card Holder"), bank=fields.get("Issuing Bank"),
+                       account=fields.get("Account/Card No")),
+        amount=amount, fee=fee, total=total, dt=dt, reference=fields.get("Reference ID"),
+        remarks=fields.get("Payment Note"), include_lines=include_lines,
+    )
+
+
+def _extract_peoples_bank_email(lines, include_lines):
+    labels = ("Transfer Date", "Reference No.", "From", "To Account No.", "Amount",
+              "Payment Mode", "Bank Name", "Remark")
+    fields = _receipt_label_fields(lines, labels)
+    dt = _parse_datetime(fields.get("Transfer Date", ""))
+    return _receipt_result(
+        lines, fields, bank="peoples_bank",
+        payer=PartyOut(name=fields.get("From")),
+        payee=PartyOut(account=fields.get("To Account No."), bank=fields.get("Bank Name")),
+        amount=_parse_money(fields.get("Amount", "")), fee=None, total=None, dt=dt,
+        reference=fields.get("Reference No."), remarks=fields.get("Remark"),
+        include_lines=include_lines,
+    )
+
+
 def extract(lines, include_lines: bool = False) -> RepaymentResult:
     warnings: List[str] = []
 
+    if _is_peoples_leasing_touch(lines):
+        return _extract_peoples_leasing_touch(lines, include_lines)
+    if _is_peoples_bank_email(lines):
+        return _extract_peoples_bank_email(lines, include_lines)
+    if _is_peoples_web_transfer(lines):
+        return _extract_peoples_web_transfer(lines, include_lines)
     if _is_cdb_self_receipt(lines):
         return _extract_cdb_self_receipt(lines, include_lines)
     if _is_combank_qplus_receipt(lines):
         return _extract_combank_qplus_receipt(lines, include_lines)
+    if _is_frimi_transaction_summary(lines):
+        return _extract_frimi_transaction_summary(lines, include_lines)
     if _is_nations_transaction_summary(lines):
         return _extract_nations_transaction_summary(lines, include_lines)
     if _is_flash_transfer_receipt(lines):
@@ -6356,6 +6692,22 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
             success = True
     elif _is_peoples_otp(lines):
         fields = _build_label_fields(lines, _PEOPLES_OTP_LABELS)
+        from_account = fields.get("From Account", "")
+        account_match = re.match(r"(?i)^\s*(LKR\s*)?(\d+(?:-\d+){2,})(?:\s*.*)?$", from_account)
+        if account_match:
+            fields["From Account"] = f"{'LKR ' if account_match.group(1) else ''}{account_match.group(2)}"
+            # The next OCR line belongs to the payer, not the account number.
+            for line in _sorted_by_y(lines):
+                if account_match.group(2) not in line.text:
+                    continue
+                boundary = _line_center_y(line.box)
+                following = [other for other in _sorted_by_y(lines)
+                             if boundary + 2 < _line_center_y(other.box) <= boundary + 150
+                             and re.fullmatch(r"[A-Za-z][A-Za-z .'-]{4,}", other.text.strip())
+                             and not _looks_like_label_text(other.text)]
+                if following:
+                    payer.name = following[0].text.strip()
+                break
         # 结构化付款/收款方：OTP 页无 Pay from/to 分区，从扁平字段回填
         if not payee.account and fields.get("Beneficiary Account Number"):
             payee.account = _account_token(fields["Beneficiary Account Number"]) or fields[
@@ -6365,7 +6717,7 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
             payee.name = fields["Beneficiary Name"]
         if not payee.bank and fields.get("Beneficiary Account Bank"):
             payee.bank = re.sub(r"^\d+\s*-\s*", "", fields["Beneficiary Account Bank"]).strip()
-        if not payer.account and fields.get("From Account"):
+        if fields.get("From Account"):
             payer.account = fields["From Account"].strip()
         payer.account_prefix, payer.account_last4 = _derive_account_parts(payer.account)
         payee.account_prefix, payee.account_last4 = _derive_account_parts(payee.account)
@@ -6377,6 +6729,8 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
             success = True
     elif bank == "peoples_bank":
         fields = _build_peoples_pay_fields(lines, payer, payee)
+        if _is_peoples_pay_sinhala_layout(lines) and fields.get("Trace No"):
+            trace_no = fields["Trace No"]
         # 僧伽罗语等标签缺失时，结构化金额常被状态栏噪点带偏，用扁平金额回填
         for src_key, setter in (
             ("Amount (LKR)", "amount"),
@@ -6698,6 +7052,7 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
         fields.pop("NARRATION", None)
     if fields.get("Remarks") and (
         _looks_like_label_text(fields["Remarks"])
+        or _looks_like_remarks_hint(fields["Remarks"])
         or re.search(r"(?i)cardless\s*deposit|cash\s*deposit", fields["Remarks"])
     ):
         fields.pop("Remarks", None)

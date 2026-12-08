@@ -116,6 +116,47 @@ def test_cdm_header_direct_window_crops_merged_date_value():
     assert main._cdm_header_direct_windows(image, outside) == main._cdm_header_standard_windows(image, outside)
 
 
+def test_frimi_rechecks_unreadable_masked_sender(monkeypatch):
+    def line(text, left, top, right, bottom, confidence=0.99):
+        return OcrLine(text=text, confidence=confidence, box=[
+            [left, top], [right, top], [right, bottom], [left, bottom]
+        ])
+
+    primary = [
+        line("FriMi", 500, 100, 690, 150),
+        line("Transaction summary", 430, 200, 760, 240),
+        line("LKR 15,500.00", 450, 300, 750, 340),
+        line("From account", 72, 400, 254, 430),
+        line("X98XXXXXXXX", 914, 400, 1131, 430, 0.8),
+        line("To", 72, 500, 104, 530),
+        line("1001096962", 969, 500, 1131, 530),
+        line("Bank name", 70, 600, 220, 630),
+        line("Commercial Bank PLC", 822, 600, 1134, 630),
+        line("Reference", 68, 700, 203, 730),
+        line("2634102120484180", 871, 700, 1128, 730),
+    ]
+
+    class Engine:
+        def recognize(self, image):
+            return primary
+
+    image = np.zeros((1000, 1200, 3), dtype=np.uint8)
+    monkeypatch.setattr(main, "_engine", Engine())
+    monkeypatch.setattr(main, "load_image", lambda data: image)
+    monkeypatch.setattr(main, "build_variants", lambda *args, **kwargs: [{"name": "color_raw", "img": image}])
+    calls = []
+    def recover(engine, img, windows, **kwargs):
+        calls.append(windows)
+        return [line("XXXXXXXX8603", 914, 400, 1131, 430, 0.94)]
+    monkeypatch.setattr(main, "_run_cdm_direct_line_windows", recover)
+
+    result = main._recognize_impl(b"image")
+    assert result["From account"] == "XXXXXXXX8603"
+    assert result["To account"] == "1001096962"
+    assert result["Reference"] == "2634102120484180"
+    assert calls
+
+
 def test_unrecognized_bank_does_not_block_generic_result(monkeypatch):
     image = np.zeros((10, 10, 3), dtype=np.uint8)
     monkeypatch.setattr(main, "load_image", lambda buf: image)

@@ -37,6 +37,7 @@ from app.stage_timing import (
 )
 
 from .extractor import (
+    _is_frimi_transaction_summary,
     _is_tall_box,
     _is_ntb_description_code,
     _is_ntb_ocr_junk_token,
@@ -1798,6 +1799,38 @@ def _recognize_impl(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
         unique = dedup_lines(lines)
 
     result = _extract_timed(unique, include_lines=False, pass_name="initial")
+    if _is_frimi_transaction_summary(unique) and not (result.fields or {}).get("From account"):
+        anchors = [line for line in unique if _norm_main_label(line.text) == "fromaccount"]
+        windows = []
+        for anchor in anchors:
+            right = max(p[0] for p in anchor.box)
+            top, bottom = min(p[1] for p in anchor.box), max(p[1] for p in anchor.box)
+            for line in unique:
+                if min(p[0] for p in line.box) <= right:
+                    continue
+                line_top, line_bottom = min(p[1] for p in line.box), max(p[1] for p in line.box)
+                if max(top, line_top) >= min(bottom, line_bottom):
+                    continue
+                if not re.search(r"(?i)[x*]", line.text):
+                    continue
+                left, right_edge = min(p[0] for p in line.box), max(p[0] for p in line.box)
+                windows.extend((
+                    (left - 6, line_top - 5, right_edge + 7, line_bottom + 8),
+                    (left - 4, line_top - 5, right_edge + 6, line_bottom + 5),
+                    (left - 12, line_top - 10, right_edge + 12, line_bottom + 10),
+                ))
+        if windows:
+            extras = []
+            for name in ("color_raw", "enhanced"):
+                with stage("ocr_frimi_from_account", variant=name):
+                    extras.extend(_run_cdm_direct_line_windows(
+                        _engine, _variant_img(variants, name), windows[:4]
+                    ))
+                probe = dedup_lines(unique + extras)
+                candidate = _extract_timed(probe, include_lines=include_lines, pass_name="frimi_account_probe")
+                if (candidate.fields or {}).get("From account"):
+                    unique, result = probe, candidate
+                    break
     account_conflict = (
         _cdm_conflicting_account_row(unique)
         if result.bank == "commercial_bank" and _is_cdm_result(result)

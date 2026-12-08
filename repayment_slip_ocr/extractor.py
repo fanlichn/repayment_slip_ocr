@@ -1424,6 +1424,11 @@ def _parse_datetime(s: str) -> Optional[str]:
     if not s:
         return None
     s = re.sub(r"\s+", " ", s.strip())
+    s = re.sub(r"(?<=\d)['’](?=\d)", "/", s)
+    # The date/time separator and the clock's colon are sometimes misread.
+    s = re.sub(r"(?i)(\d{1,2}[/.-]\d{1,2}[/.-]\d{4})\s*[-:]\s*(?=\d{1,2}[.:/]\d{2}\s*(?:am|pm))", r"\1 ", s)
+    s = re.sub(r"(?i)(\d{1,2})/(\d{2})\s*(am|pm)\b", r"\1:\2 \3", s)
+    s = re.sub(r"(?i)(\d{1,2}[/.-]\d{1,2}[/.-]\d{4})(\d{2})(\d{2})(am|pm)\b", r"\1 \2:\3 \4", s)
     s = re.sub(r"(?i)\b(am|pm)\b", lambda m: m.group(1).upper(), s)
     # OCR 把日期中的 1 读成 t/l： "02-1t-2026" / "02-1l-2026" → "02-11-2026"
     s = re.sub(r"(?i)(\d{1,2})[/.-](\d)[tl][/.-](\d{2,4})", r"\1/\g<2>1/\3", s)
@@ -2115,6 +2120,7 @@ def _normalize_money_text(value: str) -> str:
     """OCR 常把金额小数点误读成冒号（如 "2,500:00"），还原为 "2,500.00"。"""
     if not value:
         return value
+    value = re.sub(r"(\.00)0\s*$", r"\1", value)
     value = re.sub(r"(\d):(\d{1,2})(?!\d)", r"\1.\2", value)
     match = re.fullmatch(r"(?i)\s*(LKR)?\s*(\d{1,3}(?:\.\d{3})+)\.(\d{2})\s*", value)
     if match:
@@ -2496,6 +2502,8 @@ def _is_to_only_receipt(lines) -> bool:
 def _is_hnb_notified_transfer_receipt(lines) -> bool:
     """HNB success screen with a separate beneficiary bank and no sender section."""
     full = " ".join(line.text.lower() for line in lines)
+    if not re.search(r"\bhnb\b|hatton\s+national", full):
+        return False
     if any(marker in full for marker in (
         "ipay", "vishwa", "ubgo", "ubgp", "unionbank", "union bank",
         "nations trust", "nationstrust", "peoplespay", "boc smartpay", "flash",
@@ -2536,6 +2544,11 @@ def _is_hnb_app_receipt(lines) -> bool:
     # iPay 付款行常写 Hatton National Bank，不能据此判成 HNB App
     if _is_ipay_receipt(lines):
         return False
+    if ("beneficiary notified" not in full and re.search(r"\bhnb\b|hatton\s+national", full)
+            and re.search(r"\blkr\s*[\d,.]+", full)):
+        ordered_text = " ".join(line.text for line in _sorted_by_y(lines))
+        if re.search(r"[A-Za-z][A-Za-z .&']*\s*-\s*\d{6,}", ordered_text) or "transaction reference" in full:
+            return True
     if "this is an auto generated receipt" in full:
         return True
     if "fund transfer receipt" in full and "receiver reference" in full:
@@ -2591,6 +2604,9 @@ def _detect_bank(lines) -> Optional[str]:
         return "hnb"
     if _is_hnb_app_receipt(lines):
         return "hnb"
+    if ("transfer successful" in full and "beneficiary notified" in full
+            and "commercial bank" in full):
+        return "commercial_bank"
     for bank, markers in _BANK_MARKERS:
         for m in markers:
             if m == "bank of ceylon":
@@ -3152,6 +3168,29 @@ def _extract_hnb_app_parties(lines) -> tuple[PartyOut, PartyOut]:
         elif t == "to" and to_idx is None:
             to_idx = i
 
+    # Sinhala cards keep the same order even if the English section labels
+    # are absent: amount, payer, beneficiary plus account, beneficiary bank.
+    if to_idx is None:
+        for i, ln in enumerate(ordered):
+            if re.search(r"[A-Za-z].*-\s*\d{6,}\s*$", ln.text):
+                to_idx = i - 1
+                break
+            if (re.search(r"[A-Za-z].*-\s*$", ln.text) and i + 1 < len(ordered)
+                    and re.fullmatch(r"\d{6,}", ordered[i + 1].text.strip())):
+                to_idx = i - 1
+                break
+    if from_idx is None and to_idx is not None:
+        amount_positions = [i for i, line in enumerate(ordered[:to_idx + 1])
+                            if re.search(r"(?i)\blkr\s*[\d,.]+", line.text)]
+        if amount_positions:
+            for line in ordered[amount_positions[-1] + 1:to_idx + 1]:
+                name = line.text.strip()
+                if (re.fullmatch(r"[A-Z][A-Z .'-]{3,}", name)
+                        and len(name.split()) >= 2 and not _looks_like_label_text(name)
+                        and not re.search(r"\b(?:BANK|REFERENCE|TRANSFER)\b", name)):
+                    payer.name = _clean(name)
+                    break
+
     if from_idx is not None:
         for j in range(from_idx + 1, len(ordered)):
             t = ordered[j].text.strip()
@@ -3196,6 +3235,8 @@ def _extract_hnb_app_parties(lines) -> tuple[PartyOut, PartyOut]:
                     if name:
                         payee.name = _clean(name)
                     got_account = True
+                elif t.endswith("-") and re.search(r"[A-Za-z]", t):
+                    payee.name = _clean(t.rstrip("- "))
 
     payer.bank = "HNB"
     payer.account_prefix, payer.account_last4 = _derive_account_parts(payer.account)
@@ -4564,6 +4605,72 @@ def _build_dash_label_fields(lines, labels) -> dict:
     return fields
 
 
+def _repair_receiver_reference(fields, lines):
+    """Collect a receiver reference below its label, stopping at the next field."""
+    ordered = _sorted_by_y(lines)
+    for i, anchor in enumerate(ordered):
+        match = re.match(r"(?i)^\s*receiver\s*reference\s*(?:[-:：]\s*)?(.*)$", anchor.text.strip())
+        if not match:
+            continue
+        pieces = [match.group(1).strip(" -:：")] if match.group(1).strip(" -:：") else []
+        last_y = _line_center_y(anchor.box)
+        height = max(p[1] for p in anchor.box) - min(p[1] for p in anchor.box)
+        for line in ordered[i + 1:]:
+            dy = _line_center_y(line.box) - last_y
+            if dy <= 2:
+                continue
+            if dy > max(80, height * 2.5):
+                break
+            text = line.text.strip().strip(" -:：")
+            if re.search(r"(?i)\b(?:transaction\s*reference|date\s*/?\s*time|beneficiary\s*notified)\b", text):
+                break
+            if not text or _looks_like_label_text(text):
+                break
+            pieces.append(text)
+            last_y = _line_center_y(line.box)
+        if pieces:
+            value = " ".join(pieces)
+            fields["Receiver Reference"] = value
+            fields["Receiver reference"] = value
+        break
+    return fields
+
+
+def _repair_boc_smartpay_fields(fields, lines):
+    """Read SmartPay's labels and values vertically within each column."""
+    labels = {_norm_label(label) for label in _BOC_SMARTPAY_LABELS}
+    for key in ("Receiver Name", "Receiver Account & Bank", "Invoice Number", "Transaction Date", "Transaction Time"):
+        anchors = [line for line in lines if _norm_label(line.text) == _norm_label(key)]
+        for anchor in anchors:
+            y = _line_center_y(anchor.box)
+            left = min(p[0] for p in anchor.box)
+            width = max(p[0] for p in anchor.box) - left
+            column_end = left + max(150, width * 1.5)
+            following_labels = [_line_center_y(line.box) for line in lines
+                                if _norm_label(line.text) in labels
+                                and _line_center_y(line.box) > y + 2
+                                and left - 30 <= min(p[0] for p in line.box) < column_end]
+            end = min(following_labels, default=float("inf"))
+            values = [line for line in lines if y + 2 < _line_center_y(line.box) < end
+                      and left - 30 <= min(p[0] for p in line.box) < column_end
+                      and _norm_label(line.text) not in labels
+                      and not _looks_like_label_text(line.text)]
+            values.sort(key=lambda line: (_line_center_y(line.box), -line.confidence))
+            if key == "Receiver Name":
+                values = [line for line in values if re.search(r"[A-Za-z]", line.text)
+                          and not re.search(r"(?i)\blkr\b|\d[.,]\d{2}", line.text)]
+            if values:
+                value = values[0].text.strip()
+                if key == "Receiver Account & Bank":
+                    bank = next((line.text.strip() for line in values[1:]
+                                 if "bank" in line.text.lower()), None)
+                    if bank:
+                        value += " " + bank
+                fields[key] = value
+                break
+    return fields
+
+
 def _build_union_ubgo_fields(lines) -> dict:
     """Union Bank UBgo FUND TRANSFER RECEIPT：冒号同行字段 + Amount 上下布局。"""
     fields = _build_dash_label_fields(lines, _UNION_UBGO_LABELS)
@@ -4582,11 +4689,16 @@ def _build_union_ubgo_fields(lines) -> dict:
     return fields
 
 
+_NTB_REFERENCE_WATERMARK_PREFIX = re.compile(
+    r"(?i)^\s*(?:nations?[\s-]*trust(?:[\s-]*(?:bank|ba|b))?|trust[\s-]*bank)[\s-]*(?=\d)"
+)
+
+
 def _is_ntb_watermark_text(text: str) -> bool:
     """Nations Trust 斜向水印及其 OCR 残片。"""
     # A watermark can be glued to a real description.  Keep the line so the
     # value can be recovered instead of treating the entire line as a logo.
-    if re.match(
+    if _NTB_REFERENCE_WATERMARK_PREFIX.match(text or "") or re.match(
         r"^\s*(?i:nations?\s*trust(?:\s*bank|\s*ba|\s*b)?)(?=[A-Z0-9])[A-Z0-9]*\d",
         text or "",
     ):
@@ -5540,6 +5652,9 @@ def _extract_nations_transaction_summary(lines, include_lines: bool) -> Repaymen
         fields["Date & Time"] = dt.replace("T", " ")
     reference = fields.get("Reference number")
     if reference:
+        reference = _NTB_REFERENCE_WATERMARK_PREFIX.sub("", reference).strip()
+        fields["Reference number"] = reference
+    if reference:
         fields["Payment Reference"] = reference
         fields["Transaction Reference"] = reference
     if fields.get("Description"):
@@ -6077,6 +6192,22 @@ def _extract_ndb_receipt(lines, include_lines: bool) -> RepaymentResult:
     masked_match = re.search(r"[\*xX][\*xX\d\s]*\d{2,}", pay_from)
     payer_account = masked_match.group().strip() if masked_match else None
     payer_name = pay_from[masked_match.end():].strip() if masked_match else None
+    if payer_account and not payer_name:
+        anchors = [line for line in lines if _norm_label(line.text) == "payfrom"]
+        next_rows = [line for line in lines if _norm_label(line.text) == "servicecharge"]
+        for anchor in anchors:
+            start = _line_center_y(anchor.box)
+            end = min((_line_center_y(line.box) for line in next_rows
+                       if _line_center_y(line.box) > start), default=float("inf"))
+            names = [line for line in lines
+                     if start < _line_center_y(line.box) < end
+                     and _line_center_x(line.box) > _line_center_x(anchor.box)
+                     and re.fullmatch(r"[A-Za-z][A-Za-z .'-]{3,}", line.text.strip())
+                     and not _looks_like_label_text(line.text)]
+            if names:
+                payer_name = _clean(min(names, key=lambda line: _line_center_y(line.box)).text)
+                fields["Pay From"] = f"{payer_account} {payer_name}"
+                break
     if payer_account:
         fields["Payer Account Number"] = payer_account
     if payer_name:
@@ -6185,6 +6316,42 @@ def _sampath_row_values(lines, label: str):
 
 def _sampath_recover_corroborated_total(lines, total_text: str) -> Optional[float]:
     """Recover a missing decimal separator only with a matching table amount."""
+    if _parse_money(total_text) == 0:
+        headers = {}
+        for line in lines:
+            norm = _norm_label(line.text)
+            if norm in {"denom", "qty", "count", "amount"}:
+                headers.setdefault("qty" if norm == "count" else norm, line)
+        if all(key in headers for key in ("denom", "qty", "amount")):
+            xs = [_line_center_x(headers[key].box) for key in ("denom", "qty", "amount")]
+            if xs[0] < xs[1] < xs[2]:
+                header_y = max(_line_center_y(line.box) for line in headers.values())
+                end_y = min((_line_center_y(line.box) for line in lines
+                             if _norm_label(line.text) in {"remark", "total"}
+                             and _line_center_y(line.box) > header_y), default=float("inf"))
+                numeric = [line for line in lines if header_y < _line_center_y(line.box) < end_y
+                           and re.fullmatch(r"[\d,. ]+", line.text.strip())]
+                denoms = [line for line in numeric if _line_center_x(line.box) < (xs[0] + xs[1]) / 2
+                          and _parse_money(line.text) in {20, 50, 100, 200, 500, 1000, 2000, 5000}]
+                rows = []
+                for denom in sorted(denoms, key=lambda line: _line_center_y(line.box)):
+                    y = _line_center_y(denom.box)
+                    h = max(p[1] for p in denom.box) - min(p[1] for p in denom.box)
+                    if rows and abs(rows[-1][0] - y) < h * 0.5:
+                        continue
+                    row = [line for line in numeric if abs(_line_center_y(line.box) - y) <= max(15, h)]
+                    qty = [line for line in row if (xs[0] + xs[1]) / 2 <= _line_center_x(line.box) < (xs[1] + xs[2]) / 2]
+                    amounts = [line for line in row if _line_center_x(line.box) >= (xs[1] + xs[2]) / 2]
+                    if not qty or not amounts:
+                        return None
+                    quantity = _parse_money(max(qty, key=lambda line: line.confidence).text)
+                    printed = _parse_money(max(amounts, key=lambda line: line.confidence).text)
+                    expected = _parse_money(denom.text) * (quantity or 0)
+                    if not quantity or quantity != int(quantity) or printed != expected:
+                        return None
+                    rows.append((y, expected))
+                if rows:
+                    return sum(value for _, value in rows)
     compact = re.sub(r"(?i)\s|lkr|rs\.?", "", total_text or "")
     match = re.fullmatch(r"(\d{1,3})[.,](\d{3})00", compact)
     if not match:
@@ -6216,6 +6383,24 @@ def _extract_sampath_cash_deposit(lines, include_lines: bool) -> RepaymentResult
         value = _match_label_value(lines, [key])
         if value:
             fields[key] = value
+    # Reject values belonging to the neighboring ID column and prefer a
+    # type-correct value from the same horizontal row.
+    for key, valid in (
+        ("DATE", lambda value: bool(_parse_datetime(value))),
+        ("TIME", lambda value: bool(re.fullmatch(r"(?i)\s*(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?\s*(?:am|pm)?\s*", value))),
+        ("ACCOUNT NUMBER", lambda value: bool(re.fullmatch(r"\d{8,20}", value.strip()))),
+        ("REMARK", lambda value: bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 /.-]{1,}", value.strip()))),
+    ):
+        candidates = [line for line in _sampath_row_values(lines, key) if valid(line.text)]
+        if candidates:
+            fields[key] = max(candidates, key=lambda line: line.confidence).text.strip()
+        elif fields.get(key) and not valid(fields[key]):
+            fields.pop(key, None)
+    atm_candidates = _sampath_identifier_candidates(lines, "ATM ID")
+    if atm_candidates:
+        atm = _choose_sampath_identifier(atm_candidates)
+        if atm:
+            fields["ATM ID"] = atm
     transaction = fields.get("TRANSACTION", "")
     if not re.fullmatch(r"(?i)cardless\s+(?:cash\s+)?deposit", transaction.strip()):
         fields.pop("TRANSACTION", None)
@@ -6300,6 +6485,9 @@ def _extract_sampath_cash_deposit(lines, include_lines: bool) -> RepaymentResult
     recovered = _sampath_recover_corroborated_total(lines, fields.get("TOTAL", ""))
     if recovered is not None:
         amount = recovered
+    elif amount == 0:
+        fields.pop("TOTAL", None)
+        amount = None
     elif re.fullmatch(r"\d{1,3}[.,]\d{3}00", re.sub(r"(?i)\s|lkr|rs\.?", "", fields.get("TOTAL", ""))):
         # Without matching row evidence, don't return a truncated amount.
         fields.pop("TOTAL", None)
@@ -6824,6 +7012,9 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
             fields.setdefault(k, v)
     elif _is_hnb_app_receipt(lines) or _is_to_only_receipt(lines):
         fields = _build_dash_label_fields(lines, _HNB_APP_LABELS)
+        fields = _repair_receiver_reference(fields, lines)
+        if fields.get("Receiver Reference"):
+            references.receiver_ref = fields["Receiver Reference"]
         # ComBank / HNB App 金额常为独立 "LKR x,xxx.00" 行
         if not any("amount" in k.lower() for k in fields):
             for ln in lines:
@@ -6835,6 +7026,11 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
                     if value is not None:
                         fields["Amount"] = f"LKR {value:,.2f}"
                         break
+        if fields.get("Amount"):
+            parsed_amount = _parse_money(fields["Amount"])
+            if parsed_amount is not None:
+                amount = parsed_amount
+                success = True
         # HNB / ComBank App：结构化 From/To 写回扁平字段（API 只返回 fields）
         if _is_hnb_app_receipt(lines) or _is_to_only_receipt(lines):
             if payer.name:
@@ -6912,6 +7108,27 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
         dash = _build_dash_label_fields(lines, _BOC_SMARTPAY_LABELS)
         for k, v in dash.items():
             fields.setdefault(k, v)
+        fields = _repair_boc_smartpay_fields(fields, lines)
+        if fields.get("Receiver Name") and re.search(r"(?i)\blkr\b|\d[.,]\d{2}", fields["Receiver Name"]):
+            fields.pop("Receiver Name", None)
+        if fields.get("Receiver Name"):
+            payee.name = fields["Receiver Name"]
+        if fields.get("Receiver Account & Bank"):
+            account_bank = fields["Receiver Account & Bank"]
+            account_match = re.search(r"\d{6,}", account_bank)
+            if account_match:
+                payee.account = account_match.group()
+                bank_name = account_bank[account_match.end():].strip()
+                if bank_name:
+                    payee.bank = bank_name
+        combined = _parse_datetime(f"{fields.get('Transaction Date', '')} {fields.get('Transaction Time', '')}")
+        if combined:
+            dt = combined
+            fields["Date & Time"] = combined.replace("T", " ")
+        if fields.get("Invoice Number"):
+            references.transaction_id = fields["Invoice Number"]
+            fields["Payment Reference"] = fields["Invoice Number"]
+            fields["Transaction Reference"] = fields["Invoice Number"]
     elif bank == "ntb":
         # 斜向 NationsTrustBank 水印极多，先滤掉再抽字段，避免粘进 Description
         ntb_lines = _filter_ntb_watermark_lines(lines)
@@ -6921,6 +7138,28 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
         fields = _build_label_fields(lines, field_labels)
     # 金额小数点被 OCR 误读为冒号时还原（如 "2,500:00" → "2,500.00"）
     fields = _normalize_money_fields(fields)
+    if bank == "vishwa":
+        for key in ("Source Account Number", "Source Account"):
+            candidates = []
+            for line in _sampath_row_values(lines, key):
+                value = re.sub(r"^\s*\*?\s*[:：]\s*", "", line.text).strip()
+                if re.fullmatch(r"(?i)[*x\d][*x\d\s-]*\d{4,}", value):
+                    candidates.append((line.confidence, value))
+            value = str(fields.get(key) or "")
+            value = re.sub(r"^\s*\*?\s*[:：]\s*", "", value).strip()
+            if candidates:
+                value = max(candidates)[1]
+            if re.fullmatch(r"(?i)[*x\d][*x\d\s-]*\d{4,}", value):
+                fields[key] = value
+                payer.account = value
+            else:
+                fields.pop(key, None)
+                if key == "Source Account Number":
+                    payer.account = None
+        if fields.get("Amount"):
+            parsed = _parse_money(fields["Amount"])
+            if parsed is not None:
+                amount = parsed
     if _is_cash_deposit(lines) or (bank == "commercial_bank" and fields.get("DATE")):
         fields = _repair_cdm_typed_fields(fields, lines)
         customer = fields.get("CUSTOMER NAME")

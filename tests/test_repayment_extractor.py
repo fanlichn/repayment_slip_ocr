@@ -308,6 +308,30 @@ def test_nations_split_bank_logo_and_reversed_masked_account_ocr():
     assert result.fields["Reference number"] == "2632812112004990"
 
 
+@pytest.mark.parametrize("prefix", [
+    "NationsTrustBank", "NationsTrustB", "NationsTrustBa",
+    "Nations Trust Bank - ", "TrustBank", "Trust Bank - ", "",
+])
+def test_nations_reference_strips_watermark_from_every_output(prefix):
+    reference = "2633010115302397"
+    lines = [
+        _lr("Nations", 500, 100, 700, 130),
+        _lr("TrustBank", 500, 140, 700, 170),
+        _lr("Transaction summary", 400, 200, 800, 230),
+        _lr("From account", 50, 300, 250, 330),
+        _lr("XXXXXXXX5707", 950, 301, 1150, 331),
+        _lr("To account", 50, 340, 250, 370),
+        _lr("1001096962", 950, 341, 1150, 371),
+        _lr("Reference number", 50, 500, 330, 530),
+        _lr(prefix + reference, 750, 501, 1150, 531),
+    ]
+    result = extract(lines, include_lines=True)
+    for key in ("Reference number", "Payment Reference", "Transaction Reference"):
+        assert result.fields[key] == reference
+    assert result.references.bank_reference_number == reference
+    assert any(line.text == prefix + reference for line in result.lines)
+
+
 def test_nations_summary_filters_watermarks_and_keeps_same_row_values():
     lines = [
         _lr("Nations", 500, 100, 700, 130),
@@ -352,6 +376,136 @@ def test_ntb_truncated_watermark_prefix_keeps_description(prefix):
     assert _scrub_ntb_watermark_glue(prefix + "4MK4T8 881310406v") == "4MK4T8 881310406v"
     assert _scrub_ntb_watermark_glue(prefix + "PU8QAW 881310406v") == "PU8QAW 881310406v"
     assert _scrub_ntb_watermark_glue(prefix) == ""
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("02'12/2026 07:38:29", "2026-12-02T07:38:29"),
+    ("01/12/2026: 11/44AM", "2026-12-01T11:44:00"),
+    ("01/12/2026 - 8.01AM", "2026-12-01T08:01:00"),
+    ("04-12-20260128PM", "2026-12-04T13:28:00"),
+])
+def test_date_time_ocr_separator_variants(raw, expected):
+    from repayment_slip_ocr.extractor import _parse_datetime
+    assert _parse_datetime(raw) == expected
+
+
+def test_sampath_zero_total_recovers_only_from_consistent_denomination_table():
+    lines = [
+        _lr("Sampath Bank PLC", 300, 20, 600, 50),
+        _lr("DATE", 20, 100, 100, 130), _lr("03-12-2026", 140, 100, 280, 130),
+        _lr("ATM ID", 400, 100, 500, 130), _lr("A0007341", 600, 100, 740, 130),
+        _lr("TIME", 20, 140, 100, 170), _lr("2:30 PM", 140, 140, 280, 170),
+        _lr("TRX ID", 400, 140, 500, 170), _lr("810240", 600, 140, 740, 170),
+        _lr("TRANSACTION", 20, 200, 200, 230), _lr("CARDLESS CASH DEPOSIT", 250, 200, 700, 230),
+        _lr("ACCOUNT NUMBER", 20, 260, 220, 290), _lr("000911004008", 250, 260, 470, 290),
+        _lr("DENOM", 20, 320, 120, 350), _lr("QTY", 320, 320, 400, 350),
+        _lr("AMOUNT", 600, 320, 700, 350), _lr("1000", 20, 360, 120, 390),
+        _lr("0001", 320, 360, 400, 390), _lr("1000", 600, 360, 700, 390),
+        _lr("REMARK", 20, 440, 120, 470), _lr("O", 250, 440, 270, 470, 0.99),
+        _lr("P3S6XV", 250, 440, 380, 470, 0.9),
+        _lr("TOTAL", 20, 500, 120, 530), _lr("LKR 0.00", 250, 500, 400, 530),
+        _lr("STATUS", 20, 540, 120, 570), _lr("SUCCESS", 250, 540, 400, 570),
+        _lr("REFNO", 20, 580, 120, 610), _lr("A000734120261203143058-03", 250, 580, 700, 610),
+    ]
+    result = extract(lines)
+    assert result.fields["DATE"] == "03-12-2026"
+    assert result.fields["TIME"] == "2:30 PM"
+    assert result.fields["Date & Time"] == "2026-12-03 14:30:00"
+    assert result.fields["ATM ID"] == "A0007341"
+    assert result.fields["ACCOUNT NUMBER"] == "000911004008"
+    assert result.fields["REMARK"] == "P3S6XV"
+    assert result.fields["REFNO"] == "A000734120261203143058-03"
+    assert result.amount == 1000
+    assert result.fields["TOTAL"] == "1,000.00"
+    without_evidence = extract([line for line in lines if line.text != "0001"])
+    assert without_evidence.amount is None
+    assert "TOTAL" not in without_evidence.fields
+
+
+def test_sampath_sideways_rotation_needs_vertical_atm_and_body_anchors():
+    import cv2
+    from repayment_slip_ocr.main import _sideways_sampath_rotation
+    lines = [_lr("DATE", 100, 50, 120, 160), _lr("TIME", 130, 50, 150, 160),
+             _lr("ATM ID", 150, 200, 170, 320), _lr("CARDLESS CASH DEPOSIT", 650, 50, 680, 400)]
+    assert _sideways_sampath_rotation(lines, 1000) == cv2.ROTATE_90_CLOCKWISE
+    assert _sideways_sampath_rotation(lines[:2] + lines[3:], 1000) is None
+
+
+def test_hnb_sinhala_card_recovers_split_beneficiary_without_english_labels():
+    lines = [_lr("HNB", 180, 20, 300, 50), _lr("LKR 5,500.00", 150, 100, 350, 140),
+             _lr("JAYASEKARA W A T C", 100, 220, 400, 250),
+             _lr("Lak Artha Pvt Ltd -", 100, 300, 380, 330),
+             _lr("1001096962", 160, 335, 330, 365),
+             _lr("Commercial Bank PLC", 100, 410, 400, 440)]
+    result = extract(lines)
+    assert result.bank == "hnb"
+    assert result.amount == 5500
+    assert result.payer.name == "JAYASEKARA W A T C"
+    assert result.payee.name == "Lak Artha (Pvt) Ltd"
+    assert result.payee.account == "1001096962"
+    assert result.payee.bank == "Commercial Bank PLC"
+
+
+def test_combank_reference_multiline_and_unbranded_notification():
+    lines = [_lr("Transfer Successful!", 100, 40, 500, 70), _lr("LKR 5,000.00", 150, 90, 450, 120),
+             _lr("To", 200, 150, 250, 180), _lr("Loan", 180, 200, 300, 230),
+             _lr("1001096962", 180, 240, 350, 270), _lr("Commercial Bank PLC", 100, 300, 400, 330),
+             _lr("Receiver Reference -E3VGP9", 100, 360, 400, 390),
+             _lr("197785100960", 120, 395, 360, 425),
+             _lr("Transaction reference", 100, 450, 400, 480),
+             _lr("-1734458/163407846", 100, 485, 400, 515),
+             _lr("Date/Time -01/12/2026 : 11/44AM", 100, 540, 500, 570),
+             _lr("Beneficiary Notified", 120, 600, 400, 630),
+             _lr("Make Another Payment", 100, 700, 500, 730)]
+    result = extract(lines)
+    assert result.bank == "commercial_bank"
+    assert result.fields["Receiver Reference"] == "E3VGP9 197785100960"
+    assert result.references.receiver_ref == "E3VGP9 197785100960"
+    assert result.fields["Date/Time"] == "2026-12-01 11:44:00"
+
+
+def test_boc_smartpay_column_fields_and_transaction_datetime():
+    lines = [_lr("BOC SmartPay", 20, 10, 220, 35),
+             _lr("Invoice Number:", 20, 100, 170, 120), _lr("3705903787704290", 20, 125, 190, 145),
+             _lr("Transaction Date:", 360, 180, 520, 200), _lr("04-12-2026", 360, 205, 480, 225),
+             _lr("Transaction Time:", 360, 250, 520, 270), _lr("01:19 PM", 360, 275, 480, 295),
+             _lr("Receiver Account & Bank", 20, 330, 210, 350),
+             _lr("1001096962", 20, 355, 160, 375), _lr("Commercial Bank", 20, 380, 180, 400),
+             _lr("Service Charge:", 360, 420, 510, 440), _lr("LKR 25.00", 360, 445, 480, 465),
+             _lr("Receiver Name:", 20, 450, 150, 470), _lr("Lak Artha pvt ltd", 20, 475, 180, 495),
+             _lr("Description:", 20, 530, 150, 550), _lr("8S46ZA", 20, 555, 120, 575)]
+    result = extract(lines)
+    assert result.fields["Receiver Name"] == "Lak Artha pvt ltd"
+    assert result.fields["Receiver Account & Bank"] == "1001096962 Commercial Bank"
+    assert result.fields["Date & Time"] == "2026-12-04 13:19:00"
+    assert result.fields["Payment Reference"] == "3705903787704290"
+    assert result.fields["Transaction Reference"] == "3705903787704290"
+
+
+def test_vishwa_source_account_does_not_pick_amount_and_normalizes_decimal():
+    lines = [_lr("VISHWA", 20, 20, 140, 50), _lr("Source Account Number", 20, 100, 250, 130),
+             _lr("*: ********0607", 350, 100, 600, 130), _lr("Amount", 20, 150, 150, 180),
+             _lr("LKR 5,000.000", 350, 150, 600, 180)]
+    result = extract(lines)
+    assert result.fields["Source Account Number"] == "********0607"
+    assert result.fields["Amount"] == "LKR 5,000.00"
+    without_account = extract([line for line in lines if "0607" not in line.text])
+    assert "Source Account Number" not in without_account.fields
+    truncated = extract([line for line in lines if "0607" not in line.text]
+                        + [_lr("*117", 350, 100, 600, 130)])
+    assert "Source Account Number" not in truncated.fields
+
+
+def test_ndb_pay_from_payer_name_below_masked_account():
+    lines = [_lr("NDB bank", 30, 20, 160, 50), _lr("Pay To", 30, 100, 150, 130),
+             _lr("Lak Artha", 400, 100, 550, 130), _lr("000911004008", 400, 140, 550, 170),
+             _lr("Pay From", 30, 210, 150, 240), _lr("**** **** 8889", 400, 210, 550, 240),
+             _lr("KULATHUNGA R W K S R", 330, 245, 550, 275),
+             _lr("Service Charge", 30, 290, 180, 320), _lr("Receipt ID", 30, 350, 180, 380),
+             _lr("627089", 400, 350, 550, 380)]
+    result = extract(lines)
+    assert result.fields["Payer Name"] == "KULATHUNGA R W K S R"
+    assert result.payer.name == "KULATHUNGA R W K S R"
 
 
 def test_frimi_reader_covers_logo_but_not_receipt_fields():
@@ -4012,6 +4166,7 @@ def test_hnb_notified_transfer_with_commercial_beneficiary():
 
     L = lambda txt, x0, x1, y: _lr(txt, x0, y - 18, x1, y + 18)
     lines = [
+        L("HNB", 20, 100, 800),
         L("Transfer Successful!", 254, 946, 878),
         L("LKR 10,000.00", 340, 819, 982),
         L("To", 560, 609, 1110),

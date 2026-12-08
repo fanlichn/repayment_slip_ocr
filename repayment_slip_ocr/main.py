@@ -1726,6 +1726,28 @@ def _sideways_cdm_rotation(lines: List[OcrLine], image_width: int) -> Optional[i
     return cv2.ROTATE_90_CLOCKWISE if difference > 0 else cv2.ROTATE_90_COUNTERCLOCKWISE
 
 
+def _sideways_sampath_rotation(lines: List[OcrLine], image_width: int) -> Optional[int]:
+    """Detect a sideways Sampath ATM slip from its vertical header and body."""
+    headers, body = [], []
+    has_atm_id = False
+    for line in lines:
+        if not _is_tall_box(line.box):
+            continue
+        label = re.sub(r"[^a-z]", "", line.text.lower())
+        x = _line_center_x(line.box)
+        if label in {"date", "time", "atmid", "trxid"}:
+            headers.append(x)
+            has_atm_id |= label in {"atmid", "trxid"}
+        elif "cardless" in label and ("deposit" in label or label == "cardless"):
+            body.append(x)
+    if len(headers) < 2 or not has_atm_id or not body:
+        return None
+    difference = float(np.median(body) - np.median(headers))
+    if abs(difference) < image_width * 0.1:
+        return None
+    return cv2.ROTATE_90_CLOCKWISE if difference > 0 else cv2.ROTATE_90_COUNTERCLOCKWISE
+
+
 def _verify_cdm_account_conflict(engine, variants, conflict):
     """Confirm a conflicting account with two separately preprocessed crops."""
     anchor, candidates = conflict
@@ -1785,6 +1807,8 @@ def _recognize_impl(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
         if not orientation_checked:
             orientation_checked = True
             rotation = _sideways_cdm_rotation(recognized, img.shape[1])
+            if rotation is None:
+                rotation = _sideways_sampath_rotation(recognized, img.shape[1])
             if rotation is not None:
                 img = cv2.rotate(img, rotation)
                 with stage("image_preprocess_sideways_cdm"):

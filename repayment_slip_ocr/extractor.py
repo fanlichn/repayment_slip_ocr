@@ -4584,6 +4584,13 @@ def _build_union_ubgo_fields(lines) -> dict:
 
 def _is_ntb_watermark_text(text: str) -> bool:
     """Nations Trust 斜向水印及其 OCR 残片。"""
+    # A watermark can be glued to a real description.  Keep the line so the
+    # value can be recovered instead of treating the entire line as a logo.
+    if re.match(
+        r"^\s*(?i:nations?\s*trust(?:\s*bank|\s*ba|\s*b)?)(?=[A-Z0-9])[A-Z0-9]*\d",
+        text or "",
+    ):
+        return False
     compact = re.sub(r"[^a-z]", "", (text or "").lower())
     if not compact or len(compact) < 4:
         return False
@@ -4600,6 +4607,8 @@ def _is_ntb_watermark_text(text: str) -> bool:
         "tionstrustbank",
         "nationstrustbank",
         "nationstrust",
+        "nationstrustb",
+        "nationstrustba",
         "nationstrus",
         "nationstru",
         "verifiedby",
@@ -4650,6 +4659,7 @@ def _scrub_ntb_watermark_glue(value: str) -> str:
         return ""
     if _is_ntb_watermark_text(v):
         return ""
+    v = re.sub(r"^(?i:nations?\s*trust(?:\s*bank|\s*ba|\s*b)?)(?=[A-Z0-9])", "", v)
     # 去掉整段水印子串
     v = re.sub(
         r"(?i)(?:nations?\s*trust\s*bank|nationstrustbank|tionstrustbank|trustbank)",
@@ -5120,23 +5130,26 @@ def _receipt_row_values(lines, labels) -> dict:
                     continue
                 other_top = min(point[1] for point in line.box)
                 other_bottom = max(point[1] for point in line.box)
-                if max(top, other_top) >= min(bottom, other_bottom):
+                overlap = min(bottom, other_bottom) - max(top, other_top)
+                min_height = min(bottom - top, other_bottom - other_top)
+                if min_height <= 0 or overlap < 0.4 * min_height:
                     continue
                 if not line.text.strip() or _looks_like_label_text(line.text):
                     continue
-                candidates.append(line)
+                center_distance = abs((top + bottom) / 2 - (other_top + other_bottom) / 2)
+                candidates.append((line, center_distance / min_height, overlap / min_height))
         if candidates:
-            best = max(candidates, key=lambda line: line.confidence)
+            best = min(candidates, key=lambda item: (item[1], -item[2], -item[0].confidence))[0]
             fields[label] = best.text.strip()
             if label == "From account":
                 # Paddle angle classification can return the same row reversed.
                 # Keep the conventional masked-prefix variant only when an OCR
                 # candidate is exactly the character-reversal of another one.
-                for line in candidates:
+                for line, _, _ in candidates:
                     value = re.sub(r"\s+", "", line.text).upper()
                     if re.fullmatch(r"[*X]+\d{2,}", value) and any(
                         re.sub(r"\s+", "", other.text).upper() == value[::-1]
-                        for other in candidates
+                        for other, _, _ in candidates
                     ):
                         fields[label] = line.text.strip()
                         break
@@ -5330,7 +5343,14 @@ def _extract_combank_qplus_receipt(lines, include_lines: bool) -> RepaymentResul
 def _is_frimi_transaction_summary(lines) -> bool:
     labels = {_norm_label(line.text) for line in lines}
     has_logo = any(re.search(r"(?i)\bfrimi\b", line.text) for line in lines)
-    return has_logo and {"transactionsummary", "fromaccount", "to", "bankname"}.issubset(labels)
+    # The PDF viewer can cover the FriMi logo; require its bank attribution,
+    # reader overlay, and the distinctive full set of FriMi row labels.
+    covered_logo = (
+        any(re.search(r"(?i)\bby\s+nations\s+trust\s+bank\b", line.text) for line in lines)
+        and any(re.search(r"(?i)\b(?:receipt[-\s]*\d+\s+pdf|ai\s*assistant)\b", line.text) for line in lines)
+        and {"toaccountname", "servicecharge", "reference", "status", "description"}.issubset(labels)
+    )
+    return (has_logo or covered_logo) and {"transactionsummary", "fromaccount", "to", "bankname"}.issubset(labels)
 
 
 def _extract_frimi_transaction_summary(lines, include_lines: bool) -> RepaymentResult:
@@ -5338,7 +5358,17 @@ def _extract_frimi_transaction_summary(lines, include_lines: bool) -> RepaymentR
         "From account", "To", "To account name", "Bank name", "Service charge",
         "Date", "Time", "Reference", "Status", "Description",
     )
-    fields = _receipt_row_values(lines, labels)
+    receipt_lines = [
+        line for line in lines
+        if not re.fullmatch(r"(?i)\s*(?:g\s+)?ai\s*assistant\s*", line.text)
+    ]
+    fields = _receipt_row_values(receipt_lines, labels)
+    if fields.get("Description"):
+        description = re.sub(r"(?i)(?:^|\s+)(?:g\s+)?ai\s*assistant\b.*$", "", fields["Description"]).strip()
+        if description:
+            fields["Description"] = description
+        else:
+            fields.pop("Description", None)
     # Paddle can return the mask in reverse or mix letters and digits. Only
     # accept the printed masked-prefix form from the actual From account row.
     masked = []
@@ -5426,11 +5456,21 @@ def _is_nations_transaction_summary(lines) -> bool:
 
 
 def _extract_nations_transaction_summary(lines, include_lines: bool) -> RepaymentResult:
+    original_lines = lines
+    lines = _filter_ntb_watermark_lines(lines)
     labels = (
         "From account", "To account", "To account name", "Bank", "Service charge",
         "Date", "Time", "Reference number", "Status", "Description",
     )
     fields = _receipt_row_values(lines, labels)
+    for key in ("From account", "To account", "To account name", "Bank", "Description"):
+        if key not in fields:
+            continue
+        cleaned = _scrub_ntb_watermark_glue(fields[key])
+        if cleaned:
+            fields[key] = cleaned
+        else:
+            fields.pop(key, None)
     amount, fee, total = _extract_amounts(lines)
     if amount is not None:
         fields["Amount"] = f"{amount:,.2f}"
@@ -5512,7 +5552,7 @@ def _extract_nations_transaction_summary(lines, include_lines: bool) -> Repaymen
         amount=amount, fee=fee, total_debit=total, datetime=dt,
         references=ReferencesOut(bank_reference_number=reference, remarks=fields.get("Description")),
         fields=fields,
-        lines=[OcrLineOut(text=l.text, confidence=l.confidence, box=l.box) for l in lines] if include_lines else [],
+        lines=[OcrLineOut(text=l.text, confidence=l.confidence, box=l.box) for l in original_lines] if include_lines else [],
     )
 
 

@@ -6,6 +6,8 @@ ATM 存款凭条）的关键文字构造 OCR 行，验证字段抽取与校验�
 """
 from __future__ import annotations
 
+import pytest
+
 from app.ocr_engine import OcrLine
 from repayment_slip_ocr.extractor import extract
 
@@ -304,6 +306,97 @@ def test_nations_split_bank_logo_and_reversed_masked_account_ocr():
     assert result.fields["Date & Time"] == "2026-11-24 12:31:00"
     assert result.fields["Remarks"] == "re payment"
     assert result.fields["Reference number"] == "2632812112004990"
+
+
+def test_nations_summary_filters_watermarks_and_keeps_same_row_values():
+    lines = [
+        _lr("Nations", 500, 100, 700, 130),
+        _lr("TrustBank", 500, 140, 700, 170),
+        _lr("Transaction summary", 400, 200, 800, 230),
+        _lr("From account", 50, 300, 250, 330),
+        _lr("NationsTrustBank", 750, 300, 900, 330, 0.999),
+        _lr("XXXXXXXX9246", 950, 301, 1150, 331, 0.85),
+        _lr("To account", 50, 340, 250, 370),
+        _lr("1001096962", 950, 341, 1150, 381, 0.999),
+        _lr("To account name", 50, 380, 330, 410),
+        _lr("Nations", 760, 380, 900, 410, 0.999),
+        _lr("Lak Artha services", 850, 381, 1150, 411, 0.85),
+        _lr("Bank", 50, 420, 200, 450),
+        _lr("Commercial Bank PLC", 850, 421, 1150, 461, 0.999),
+        _lr("Service charge", 50, 460, 300, 490),
+        _lr("LKR 25.00", 1000, 461, 1150, 491, 0.85),
+        _lr("Reference number", 50, 500, 330, 530),
+        _lr("2633710121232299", 850, 501, 1150, 541, 0.999),
+        _lr("Status", 50, 540, 200, 570),
+        _lr("Success", 1000, 541, 1150, 581, 0.95),
+        _lr("Description", 50, 580, 250, 610),
+        _lr("NationsTrustB4MK4T8 881310406v", 750, 581, 1150, 611, 0.85),
+    ]
+    result = extract(lines, include_lines=True)
+    assert result.fields["From account"] == "XXXXXXXX9246"
+    assert result.fields["To account"] == "1001096962"
+    assert result.fields["To account name"] == "Lak Artha services"
+    assert result.fields["Bank"] == "Commercial Bank PLC"
+    assert result.fields["Service charge"] == "LKR 25.00"
+    assert result.fields["Reference number"] == "2633710121232299"
+    assert result.fields["Status"] == "Success"
+    assert result.fields["Description"] == "4MK4T8 881310406v"
+    assert result.fields["Remarks"] == "4MK4T8 881310406v"
+    assert any(line.text == "NationsTrustBank" for line in result.lines)
+
+
+@pytest.mark.parametrize("prefix", ["NationsTrust", "NationsTrustB", "NationsTrustBa", "NationsTrustBank"])
+def test_ntb_truncated_watermark_prefix_keeps_description(prefix):
+    from repayment_slip_ocr.extractor import _scrub_ntb_watermark_glue
+
+    assert _scrub_ntb_watermark_glue(prefix + "4MK4T8 881310406v") == "4MK4T8 881310406v"
+    assert _scrub_ntb_watermark_glue(prefix + "PU8QAW 881310406v") == "PU8QAW 881310406v"
+    assert _scrub_ntb_watermark_glue(prefix) == ""
+
+
+def test_frimi_reader_covers_logo_but_not_receipt_fields():
+    from repayment_slip_ocr.extractor import _is_frimi_transaction_summary
+
+    lines = [
+        _lr("Receipt-5 PDF", 490, 667, 710, 714),
+        _lr("By Nations Trust Bank", 499, 789, 701, 817),
+        _lr("Transaction summary", 436, 842, 762, 884),
+        _lr("Amount", 542, 903, 661, 942),
+        _lr("LKR 5,000.00", 467, 953, 727, 992),
+        _lr("From account", 67, 1081, 254, 1117),
+        _lr("XXXXXXXX0504", 912, 1086, 1128, 1117),
+        _lr("To", 75, 1189, 107, 1217),
+        _lr("000911004008", 938, 1189, 1131, 1220),
+        _lr("To account name", 67, 1289, 297, 1325),
+        _lr("Lak Artha PVT Itd", 888, 1289, 1134, 1325),
+        _lr("Bank name", 68, 1386, 223, 1431),
+        _lr("Sampath Bank PLC", 862, 1392, 1131, 1428),
+        _lr("Service charge", 64, 1489, 269, 1534),
+        _lr("LKR 25.00", 989, 1497, 1131, 1528),
+        _lr("Date", 66, 1591, 146, 1637),
+        _lr("01 Dec 2026", 961, 1600, 1131, 1631),
+        _lr("Time", 69, 1703, 141, 1736),
+        _lr("04:22", 1053, 1703, 1134, 1739),
+        _lr("Reference", 68, 1797, 211, 1843),
+        _lr("2633504121975502", 871, 1803, 1131, 1842),
+        _lr("Status", 66, 1906, 159, 1945),
+        _lr("Success", 1005, 1902, 1134, 1948),
+        _lr("Description", 67, 2005, 228, 2051),
+        _lr("FH6PP6 prabhath", 880, 2011, 1122, 2047),
+        _lr("G AI Assistant", 793, 2167, 1105, 2225),
+        _lr("Edit PDF", 63, 2542, 182, 2581),
+    ]
+    assert _is_frimi_transaction_summary(lines)
+    result = extract(lines)
+    assert result.fields["To"] == "000911004008"
+    assert result.fields["Bank name"] == "Sampath Bank PLC"
+    assert result.fields["Reference"] == "2633504121975502"
+    assert result.fields["Description"] == "FH6PP6 prabhath"
+    assert result.fields["Remarks"] == "FH6PP6 prabhath"
+    glued = [line for line in lines if line.text != "FH6PP6 prabhath"]
+    glued.append(_lr("FH6PP6 prabhath G AI Assistant", 880, 2011, 1122, 2047))
+    assert extract(glued).fields["Description"] == "FH6PP6 prabhath"
+    assert not _is_frimi_transaction_summary([line for line in lines if line.text == "Transaction summary"])
 
 
 def test_nations_date_uses_valid_footer_when_fee_overlaps_date_row():

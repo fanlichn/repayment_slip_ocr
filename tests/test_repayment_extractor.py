@@ -3249,6 +3249,36 @@ def test_peoples_pay_sinhala_name_below_currency_and_trace():
     assert "Trace No" not in no_date_fields
 
 
+def test_peoples_pay_sinhala_prefers_uppercase_payer_over_ocr_label_noise():
+    from repayment_slip_ocr.extractor import _extract_peoples_pay_positional
+
+    lines = [
+        _lr("People's Bank", 800, 871, 1108, 927),
+        _lr("195200*******22", 726, 942, 1109, 1018),
+        _lr("Goye ee", 108, 1042, 587, 1097, 0.54),
+        _lr("LKR", 1000, 1042, 1108, 1105),
+        _lr("HT NILANTHIE", 800, 1137, 1100, 1192, 0.926),
+        _lr("HT NILANTHI", 808, 1141, 1108, 1196, 0.974),
+        _lr("Ssy gocs", 100, 1320, 580, 1385, 0.55),
+        _lr("Lak Artha", 856, 1468, 1113, 1545),
+        _lr("Commercial Bank PLC", 617, 1568, 1108, 1624),
+        _lr("1001096962", 792, 1651, 1100, 1707),
+        _lr("1,620.00", 900, 1881, 1112, 1945),
+        _lr("25.00", 971, 2238, 1100, 2281),
+        _lr("2026/12/01 16:37:21", 562, 2535, 1092, 2590),
+        _lr("2026120100116914", 638, 2768, 1092, 2824),
+    ]
+    result = extract(lines)
+    assert result.fields["Payer Name"] == "HT NILANTHI"
+    assert result.payer.name == "HT NILANTHI"
+    assert result.fields["Payer Account No"] == "195200*******22"
+    assert result.fields["Payee Account No"] == "1001096962"
+    payer, _, _ = _extract_peoples_pay_positional(
+        [ln for ln in lines if ln.text not in {"HT NILANTHI", "HT NILANTHIE"}]
+    )
+    assert payer.name is None
+
+
 def test_peoples_web_interbank_transfer_fields():
     rows = [
         ("INTERBANK FUND TRANSFER", None),
@@ -3340,6 +3370,32 @@ def test_peoples_bank_email_keeps_reference_and_masked_account_distinct():
     assert result.fields["Remark"] == "198502504877"
     assert result.fields["Remarks"] == "198502504877"
     assert result.amount == 5000.0
+
+
+def test_peoples_bank_email_strips_colons_from_separate_value_boxes():
+    lines = [_lr("Greetings from People's Bank", 50, 50, 500, 80)]
+    pairs = [
+        ("Transfer Date", ": 2026-12-03 09:27"),
+        ("Reference No.", ": 2612032429842807"),
+        ("From", ": G RAJESHKANNA"),
+        ("To Account No.", ": 1**962"),
+        ("Amount", ": LKR 2985.00"),
+        ("Payment Mode", ": LANKAPAY - ONLINE"),
+        ("Bank Name", ": Commercial Bank PLC"),
+        ("Remark", ": 198502504877"),
+    ]
+    for index, (label, value) in enumerate(pairs):
+        y = 150 + index * 60
+        lines += [_lr(label, 50, y, 230, y + 30), _lr(value, 300, y, 700, y + 30)]
+    result = extract(lines)
+    assert result.fields["From"] == "G RAJESHKANNA"
+    assert result.fields["Amount"] == "LKR 2985.00"
+    assert result.fields["Bank Name"] == "Commercial Bank PLC"
+    assert result.fields["Remark"] == result.fields["Remarks"] == "198502504877"
+    assert result.payer.name == "G RAJESHKANNA"
+    assert result.payee.account == "1**962"
+    assert result.payee.bank == "Commercial Bank PLC"
+    assert result.amount == 2985.0
 
 
 def test_money_normalization_currency_and_peoples_pay_missing_total():

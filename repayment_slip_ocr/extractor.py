@@ -2730,28 +2730,47 @@ def _extract_peoples_pay_positional(lines) -> tuple[PartyOut, PartyOut, dict]:
             if name_lines and limit_y - _line_center_y(name_lines[-1].box) <= 180:
                 recipient_names = [name_lines[-1]]
         payer_end = min((_line_center_y(ln.box) for ln in recipient_names), default=limit_y)
-        for ln in ordered:
-            y = _line_center_y(ln.box)
-            if not py + 5 < y < payer_end - 5:
-                continue
-            text = ln.text.strip()
-            if not re.fullmatch(r"[A-Za-z][A-Za-z .'-]+", text):
-                continue
-            name = _clean_person_or_org_name(ln.text)
-            if name:
-                payer.name = name
-                fields["Payer Name"] = name
-                break
-        if not payer.name:
-            for ln in reversed([x for x in ordered if _line_center_y(x.box) < py - 5]):
+        below_bank = [ln for ln in ordered if py + 5 < _line_center_y(ln.box) < payer_end - 5]
+        bank_height = max(p[1] for p in peoples_ln.box) - min(p[1] for p in peoples_ln.box)
+        above_bank = list(reversed([
+            ln for ln in ordered
+            if py - max(250.0, 3 * bank_height) <= _line_center_y(ln.box) < py - 5
+        ]))
+        # English payer names in this interface are usually uppercase. The
+        # English OCR model also emits mixed-case Sinhala heading fragments;
+        # do not let those outrank the real name in either card layout.
+        for candidates, require_upper in ((below_bank, True), (above_bank, True),
+                                          (below_bank, False), (above_bank, False)):
+            valid = []
+            for ln in candidates:
                 text = ln.text.strip()
                 if not re.fullmatch(r"[A-Za-z][A-Za-z .'-]+", text):
                     continue
+                if re.search(r"(?i)\bpeople'?s\b|receipt|transaction|www\.", text):
+                    continue
+                if candidates is below_bank:
+                    bank_left = min(p[0] for p in peoples_ln.box)
+                    bank_width = max(p[0] for p in peoples_ln.box) - bank_left
+                    if max(p[0] for p in ln.box) < bank_left - max(50.0, bank_width * 0.3):
+                        continue
+                if require_upper and text != text.upper():
+                    continue
+                if not require_upper and any(
+                    word[0].islower() for word in re.findall(r"[A-Za-z]+", text)
+                ):
+                    continue
                 name = _clean_person_or_org_name(text)
                 if name:
-                    payer.name = name
-                    fields["Payer Name"] = name
-                    break
+                    valid.append((ln, name))
+            if valid:
+                first = valid[0][0]
+                first_y = _line_center_y(first.box)
+                height = max(p[1] for p in first.box) - min(p[1] for p in first.box)
+                same_row = [(line, name) for line, name in valid
+                            if abs(_line_center_y(line.box) - first_y) <= max(15.0, height * 0.5)]
+                payer.name = max(same_row, key=lambda item: item[0].confidence)[1]
+                fields["Payer Name"] = payer.name
+                break
         for ln in ordered:
             y = _line_center_y(ln.box)
             if y <= py + 5 or y >= limit_y:
@@ -6434,6 +6453,9 @@ def _extract_peoples_bank_email(lines, include_lines):
     labels = ("Transfer Date", "Reference No.", "From", "To Account No.", "Amount",
               "Payment Mode", "Bank Name", "Remark")
     fields = _receipt_label_fields(lines, labels)
+    # OCR often detects the aligned colon as part of a separate value box.
+    fields = {key: re.sub(r"^\s*(?:[:：]\s*)+", "", value).strip()
+              for key, value in fields.items()}
     dt = _parse_datetime(fields.get("Transfer Date", ""))
     return _receipt_result(
         lines, fields, bank="peoples_bank",

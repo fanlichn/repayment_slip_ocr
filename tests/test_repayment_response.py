@@ -98,6 +98,24 @@ def test_counter_form_missing_title_does_not_reject_electronic_receipts():
     ))
 
 
+def test_cdm_header_direct_window_crops_merged_date_value():
+    def line(text, box):
+        return OcrLine(text=text, confidence=0.95, box=box)
+
+    lines = [
+        line("03T2/26", [[262, 781], [430, 781], [430, 867], [262, 867]]),
+        line("TIME", [[482, 777], [561, 785], [556, 826], [477, 818]]),
+        line("TRACE", [[271, 866], [367, 873], [364, 918], [267, 910]]),
+    ]
+    image = np.zeros((2700, 1200, 3), dtype=np.uint8)
+    windows = main._cdm_header_direct_windows(image, lines)
+    x0, y0, x1, y1 = windows[0]
+    assert x0 <= 262 and x1 >= 430
+    assert 800 < y0 < 830 and y1 >= 867
+    outside = [line("03T2/26", [[800, 781], [968, 781], [968, 867], [800, 867]])] + lines[1:]
+    assert main._cdm_header_direct_windows(image, outside) == main._cdm_header_standard_windows(image, outside)
+
+
 def test_unrecognized_bank_does_not_block_generic_result(monkeypatch):
     image = np.zeros((10, 10, 3), dtype=np.uint8)
     monkeypatch.setattr(main, "load_image", lambda buf: image)

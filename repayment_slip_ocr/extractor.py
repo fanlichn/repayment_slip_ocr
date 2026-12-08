@@ -1869,6 +1869,7 @@ def _breakdown_from_columns(lines, total_amount: Optional[float]) -> List[Denomi
     qty_rows: List[tuple] = []
     denom_rows: List[tuple] = []
     amount_rows: List[tuple] = []
+    merged_qty_rows: List[tuple] = []
     for ln in ordered:
         y = _line_center_y(ln.box)
         if y <= header_y + 2 or y >= row_y_max:
@@ -1878,6 +1879,14 @@ def _breakdown_from_columns(lines, total_amount: Optional[float]) -> List[Denomi
             continue
         cx = _line_center_x(ln.box)
         text = ln.text.strip()
+        # A worn note count and its currency can be detected together as
+        # "2LKR"; the left edge must still lie in the NOTES column.
+        merged_qty = re.fullmatch(r"(?i)(\d{1,3})\s*LKR", text)
+        if merged_qty and min(p[0] for p in ln.box) < b1:
+            entry = (y - notes_header_y, int(merged_qty.group(1)), ln.confidence)
+            qty_rows.append(entry)
+            merged_qty_rows.append(entry)
+            continue
         if cx < b1:
             # A detector may merge adjacent quantities (e.g. 3 and 2 into 32).
             # Such tall boxes span multiple rows and must not become a note count.
@@ -1935,6 +1944,21 @@ def _breakdown_from_columns(lines, total_amount: Optional[float]) -> List[Denomi
         seen_denoms.add(denom)
         unique_denoms.append((y, denom))
     denom_rows = unique_denoms
+
+    # When multiple OCR variants produce conflicting denominations on the
+    # same row, a visible merged note count and row amount can disambiguate
+    # them. Preserve the original behavior if the evidence is not unique.
+    for qty_y, qty, _ in merged_qty_rows:
+        nearby_denoms = [(y, denom) for y, denom in denom_rows if abs(y - qty_y) < 55]
+        matching = {
+            denom for y, denom in nearby_denoms
+            if any(abs(y - amount_y) < 55 and abs(qty * denom - value) < 0.01
+                   for amount_y, value in amount_rows)
+        }
+        if len(matching) == 1:
+            chosen = matching.pop()
+            denom_rows = [(y, denom) for y, denom in denom_rows
+                          if abs(y - qty_y) >= 55 or denom == chosen]
 
     # OCR 漏读 VALUE 列时：NOTES 数量行多于面额行（如 4、3 两行数量但只认出 500），
     # 按索引硬配对会把总额算少；此时放弃不完整明细，避免把 4×500 当成存款总额。
@@ -3687,9 +3711,10 @@ def _is_plausible_cdm_field_value(key: str, value: str) -> bool:
         return False
     kn = _norm_label(key)
     if kn == "date":
-        return bool(re.search(r"\d{1,2}[/.\-]\d{1,2}[/.\-]\d{2,4}", v)) and not re.search(
-            r"(?i)bank|commercial|trace|terminal", v
-        )
+        if re.search(r"(?i)bank|commercial|trace|terminal", v):
+            return False
+        match = re.search(r"(?<!\d)\d{1,2}[/.\-]\d{1,2}[/.\-]\d{2,4}(?!\d)", v)
+        return bool(_parse_datetime(v) or (match and _parse_datetime(match.group(0))))
     if kn == "time":
         return _normalize_cdm_time(v) is not None
     if kn == "terminalid":
@@ -4086,6 +4111,26 @@ def _recover_cdm_narration(lines) -> Optional[str]:
             # Narration/参考码允许字母数字；OCR 常把夹在字母数字间的 S 读成 $。
             return re.sub(r"(?<=[A-Za-z0-9])\$(?=[A-Za-z0-9])", "S", value)
     return None
+
+
+def _cdm_narration_is_mobile_label_noise(value: str, lines) -> bool:
+    """Reject an OCR alternative of the MOBILE NO label used as narration."""
+    if not value:
+        return False
+    candidates = [line for line in lines if _norm_label(line.text) == _norm_label(value)]
+    mobile_labels = [line for line in lines
+                     if _norm_label(line.text) in {"mobileno", "mobilenumber"}
+                     and float(getattr(line, "confidence", 0.0) or 0.0) >= 0.8]
+    for candidate in candidates:
+        cx0, cx1 = min(p[0] for p in candidate.box), max(p[0] for p in candidate.box)
+        cy0, cy1 = min(p[1] for p in candidate.box), max(p[1] for p in candidate.box)
+        for label in mobile_labels:
+            lx0, lx1 = min(p[0] for p in label.box), max(p[0] for p in label.box)
+            ly0, ly1 = min(p[1] for p in label.box), max(p[1] for p in label.box)
+            if (min(cx1, lx1) - max(cx0, lx0) >= 0.5 * min(cx1 - cx0, lx1 - lx0)
+                    and min(cy1, ly1) - max(cy0, ly0) >= 0.5 * min(cy1 - cy0, ly1 - ly0)):
+                return True
+    return False
 
 
 def _repair_cdm_typed_fields(fields: dict, lines) -> dict:
@@ -4692,6 +4737,12 @@ def _synthesize_cdm_datetime_fields(fields: dict) -> dict:
     date_v = fields.get("DATE")
     time_v = fields.get("TIME")
     if not date_v:
+        return fields
+    if not _parse_datetime(str(date_v)):
+        fields.pop("DATE", None)
+        for key in ("Date & Time", "Transaction Date/Time"):
+            if fields.get(key) and not _parse_datetime(str(fields[key])):
+                fields.pop(key, None)
         return fields
     if time_v and _looks_like_terminal_id_value(time_v):
         fields.pop("TIME", None)
@@ -6111,6 +6162,7 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
     if _is_ipay_receipt(lines) or _is_cash_deposit(lines):
         is_cdm = _is_cash_deposit(lines)
         trace_anchors = [line for line in lines if _norm_label(line.text) == "trace"] if is_cdm else []
+        date_anchors = [line for line in lines if _norm_label(line.text) == "date"] if is_cdm else []
         def usable_near_horizontal_line(line):
             box = line.box
             width = max(point[0] for point in box) - min(point[0] for point in box)
@@ -6118,6 +6170,16 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
             # than nearby numbers; keep the broader tolerance to these labels.
             label = _norm_label(line.text)
             slope = 0.24 if is_cdm and label in {"notes", "depositamount"} else (0.12 if is_cdm else 0.07)
+            if is_cdm and date_anchors:
+                date_text = _repair_cdm_date_ocr(line.text)
+                if date_text and _is_plausible_cdm_field_value("DATE", date_text):
+                    for anchor in date_anchors:
+                        dx = abs(_line_center_x(box) - _line_center_x(anchor.box))
+                        dy = _line_center_y(box) - _line_center_y(anchor.box)
+                        height = max(point[1] for point in anchor.box) - min(point[1] for point in anchor.box)
+                        if dx <= max(180.0, height * 2) and -height * 0.5 <= dy <= max(200.0, height * 3):
+                            slope = max(slope, 0.20)
+                            break
             if is_cdm and re.fullmatch(r"\d{3,6}", line.text.strip()):
                 for anchor in trace_anchors:
                     anchor_box = anchor.box
@@ -6649,6 +6711,14 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
             "S",
             str(fields["Remarks"]),
         )
+    if _is_cash_deposit(lines) and _cdm_narration_is_mobile_label_noise(
+        str(fields.get("NARRATION") or ""), lines
+    ):
+        false_narration = fields.pop("NARRATION", None)
+        if _norm_label(str(fields.get("Remarks") or "")) == _norm_label(str(false_narration or "")):
+            fields.pop("Remarks", None)
+        if _norm_label(str(references.remarks or "")) == _norm_label(str(false_narration or "")):
+            references.remarks = None
     # NTB：Remarks/Description 兜底写入后再剥一次水印乱码（如 NatiPU8QAW）
     if bank == "ntb":
         for key in ("Description", "Remarks"):

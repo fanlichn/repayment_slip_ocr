@@ -914,6 +914,35 @@ def _cdm_header_direct_windows(img: np.ndarray, lines: List[OcrLine]) -> List[tu
     """DATE/TIME/TERMINAL 的值行分三列直读，避免 17:00 噪声抢占 08:03。"""
     h, w = img.shape[:2]
     rx0, rx1 = _cdm_receipt_x_bounds(lines, w)
+    # DATE and its value can merge into one tall detection. Read the lower
+    # part again only when it is aligned with the TIME/TRACE header.
+    damaged_date_windows = []
+    time_lines = [ln for ln in lines if _norm_main_label(ln.text) == "time"]
+    trace_lines = [ln for ln in lines if _norm_main_label(ln.text) == "trace"]
+    if time_lines and trace_lines:
+        time_line = min(time_lines, key=lambda ln: _line_center_y(ln.box))
+        trace_y = min(_line_center_y(ln.box) for ln in trace_lines)
+        for line in lines:
+            text = line.text.strip()
+            if not re.fullmatch(r"(?i)\d{1,2}[a-z0-9./-]{1,5}/\d{2,4}", text):
+                continue
+            left, right = min(p[0] for p in line.box), max(p[0] for p in line.box)
+            top, bottom = min(p[1] for p in line.box), max(p[1] for p in line.box)
+            height = bottom - top
+            if (height < 45 or right > min(p[0] for p in time_line.box) + 20
+                    or abs(_line_center_y(line.box) - _line_center_y(time_line.box)) > max(120.0, height * 1.5)
+                    or bottom > trace_y):
+                continue
+            damaged_date_windows.append((left - 15, top + height * 0.35, right + 10, bottom + 5))
+    if damaged_date_windows:
+        return damaged_date_windows + _cdm_header_standard_windows(img, lines)
+    return _cdm_header_standard_windows(img, lines)
+
+
+def _cdm_header_standard_windows(img: np.ndarray, lines: List[OcrLine]) -> List[tuple]:
+    """Default date/time/terminal column windows."""
+    h, w = img.shape[:2]
+    rx0, rx1 = _cdm_receipt_x_bounds(lines, w)
     labels = [
         ln
         for ln in lines

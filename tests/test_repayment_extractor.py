@@ -780,6 +780,49 @@ def test_sampath_partially_obscured_receipt_keeps_readable_fields():
     assert not _is_sampath_cash_deposit(without_bank)
 
 
+def test_cdm_invalid_calendar_date_is_not_returned_or_combined():
+    from repayment_slip_ocr.extractor import _synthesize_cdm_datetime_fields
+
+    for invalid in ("00/12/26", "39/12/26", "31/02/26"):
+        fields = {"DATE": invalid, "TIME": "17:50", "Date & Time": f"{invalid} 17:50:00"}
+        result = _synthesize_cdm_datetime_fields(fields)
+        assert "DATE" not in result
+        assert "Date & Time" not in result
+        assert "Transaction Date/Time" not in result
+        assert result["TIME"] == "17:50"
+
+
+def test_cdm_merged_note_count_uses_printed_row_amount():
+    from repayment_slip_ocr.extractor import _breakdown_from_columns
+
+    lines = [
+        _lr("NOTES", 274, 1456, 387, 1495),
+        _lr("VALUE", 369, 1452, 512, 1507),
+        _lr("AMOUNT", 781, 1474, 901, 1523),
+        _lr("2LKR", 346, 1522, 490, 1572),
+        _lr("500.00", 511, 1531, 626, 1572),
+        _lr("5,000.00", 511, 1531, 626, 1572, 0.7),
+        _lr("1.000.00", 753, 1532, 904, 1593),
+        _lr("DEPOSIT AMOUNT", 262, 1605, 512, 1650),
+    ]
+    rows = _breakdown_from_columns(lines, 1000)
+    assert len(rows) == 1
+    assert (rows[0].quantity, rows[0].denomination, rows[0].amount) == (2, 500.0, 1000.0)
+
+
+def test_cdm_rejects_mobile_label_noise_as_narration():
+    from repayment_slip_ocr.extractor import _cdm_narration_is_mobile_label_noise
+
+    lines = [
+        _lr("NARRATION", 284, 1197, 439, 1254, 0.99),
+        _lr("MOBILE NO.", 276, 1297, 433, 1342, 0.88),
+        _lr("tCILe 4)", 276, 1297, 434, 1345, 0.54),
+        _lr("ISHARA", 490, 1200, 620, 1250, 0.98),
+    ]
+    assert _cdm_narration_is_mobile_label_noise("tCILe 4)", lines)
+    assert not _cdm_narration_is_mobile_label_noise("ISHARA", lines)
+
+
 def test_cdm_trace_digits_do_not_override_time():
     lines = [
         _lr("COMMERCIAL BANK OF CEYLON PLC", 340, 870, 1250, 930),
@@ -1206,6 +1249,50 @@ def test_cdm_deposit_amount_comma_read_as_dot():
     r = extract(_make(rows))
     assert r.amount == 5000.0
     assert r.total_debit == 5000.0
+
+
+def test_cdm_date_with_moderate_skew_is_kept_in_header():
+    def raw(text, box, confidence=0.99):
+        return OcrLine(text=text, confidence=confidence, box=box)
+
+    lines = [
+        _lr("COMMERCIAL BANK", 250, 1100, 1000, 1160),
+        raw("DATE", [[103, 1417], [233, 1440], [221, 1503], [91, 1480]]),
+        raw("04/12/26", [[101, 1481], [339, 1514], [330, 1576], [92, 1544]], 0.996),
+        raw("TIME", [[446, 1464], [567, 1479], [558, 1546], [437, 1531]]),
+        raw("10:32", [[438, 1528], [587, 1539], [582, 1601], [434, 1590]]),
+        raw("TRACE", [[91, 1584], [251, 1611], [238, 1679], [79, 1651]]),
+        raw("267", [[459, 1631], [558, 1644], [549, 1711], [450, 1698]]),
+        raw("TRANSACTION", [[79, 1747], [403, 1790], [394, 1853], [71, 1810]]),
+        raw(":CARDLESS DEPOSIT", [[477, 1799], [979, 1835], [975, 1893], [472, 1857]]),
+        raw("ACCOUNT NUMBER:1001096962", [[65, 1857], [816, 1927], [809, 1998], [58, 1927]]),
+        raw("CUSTOMER NAME :LAK ARTHA SERVICES", [[55, 1978], [997, 2056], [992, 2114], [50, 2036]]),
+        _lr("NARRATION:ISHARA", 40, 2150, 500, 2200),
+        _lr("DEPOSIT AMOUNT LKR 17,400.00", 30, 2800, 1050, 2860),
+        _lr("TRANSACTION STATUS SUCCESSFUL", 50, 2910, 950, 2970),
+    ]
+    result = extract(lines)
+    assert result.fields["DATE"] == "2026-12-04 00:00:00"
+    assert result.fields["TIME"] == "10:32"
+    assert result.fields["Date & Time"] == "2026-12-04 10:32:00"
+    assert result.fields["Transaction Date/Time"] == "2026-12-04 10:32:00"
+    assert result.fields["ACCOUNT NUMBER"] == "1001096962"
+    assert result.fields["CUSTOMER NAME"] == "LAK ARTHA SERVICES"
+    assert result.fields["DEPOSIT AMOUNT"].replace("LKR", "").strip() == "17,400.00"
+
+    # A similarly tilted date outside the header is not evidence of DATE.
+    other_date = raw("04/12/26", [[1200, 2500], [1438, 2533], [1429, 2595], [1191, 2562]])
+    without_date = extract([line for line in lines if line.text != "04/12/26"] + [other_date])
+    assert not without_date.fields.get("DATE")
+    assert not without_date.fields.get("Date & Time")
+    without_label = extract([line for line in lines if line.text not in {"DATE", "04/12/26"}] + [other_date])
+    assert not without_label.fields.get("DATE")
+    assert not without_label.fields.get("Date & Time")
+    invalid_date = raw("00/12/26", [[101, 1481], [339, 1514], [330, 1576], [92, 1544]])
+    invalid_result = extract([line for line in lines if line.text != "04/12/26"] + [invalid_date])
+    assert not invalid_result.fields.get("DATE")
+    assert not invalid_result.fields.get("Date & Time")
+    assert not invalid_result.fields.get("Transaction Date/Time")
 
 
 def test_cdm_datetime_split_lines():

@@ -146,6 +146,10 @@ def _is_cdm_result(result) -> bool:
     fields = result.fields or {}
     if getattr(result, "doc_type", None) == "digital_cash_deposit_slip":
         return False
+    # The cash-deposit-cardless ATM layout has a different header and total
+    # section from the CDM layout targeted by the extra crop passes below.
+    if str(fields.get("TRANSACTION", "")).upper() == "CASH DEPOSIT CARDLESS":
+        return False
     if getattr(result, "bank", None) in {"sampath_bank", "seylan_bank"}:
         return False
     return (
@@ -1728,19 +1732,28 @@ def _sideways_cdm_rotation(lines: List[OcrLine], image_width: int) -> Optional[i
 
 def _sideways_sampath_rotation(lines: List[OcrLine], image_width: int) -> Optional[int]:
     """Detect a sideways Sampath ATM slip from its vertical header and body."""
-    headers, body = [], []
-    has_atm_id = False
+    headers, body, middle = [], [], []
+    has_bank = has_atm_id = has_cardless = False
     for line in lines:
         if not _is_tall_box(line.box):
             continue
         label = re.sub(r"[^a-z]", "", line.text.lower())
         x = _line_center_x(line.box)
-        if label in {"date", "time", "atmid", "trxid"}:
+        if "sampathbank" in label:
+            has_bank = True
             headers.append(x)
-            has_atm_id |= label in {"atmid", "trxid"}
-        elif "cardless" in label and ("deposit" in label or label == "cardless"):
+        elif label in {"date", "time"} or label.startswith(("atmid", "trxid")):
+            headers.append(x)
+            has_atm_id |= label.startswith(("atmid", "trxid"))
+        elif label.startswith(("total", "refno")):
             body.append(x)
-    if len(headers) < 2 or not has_atm_id or not body:
+        elif "cardless" in label:
+            has_cardless = True
+            middle.append(x)
+    if not body:
+        body = middle
+    if not headers or not body or not ((has_bank and (has_atm_id or has_cardless))
+                                       or (has_atm_id and has_cardless)):
         return None
     difference = float(np.median(body) - np.median(headers))
     if abs(difference) < image_width * 0.1:
@@ -1777,6 +1790,23 @@ def _verify_cdm_account_conflict(engine, variants, conflict):
     return votes[0] if votes[0] == votes[1] else None
 
 
+def _combank_cardless_status_windows(lines: List[OcrLine], image_width: int, image_height: int) -> List[tuple]:
+    """Bound the status row between the printed total and the receipt footer."""
+    totals = [line for line in lines if re.match(r"(?i)^\s*total\b|^\s*total(?=\d)", line.text)]
+    if not totals:
+        return []
+    total = max(totals, key=lambda line: line.confidence)
+    y = _line_center_y(total.box)
+    height = max(p[1] for p in total.box) - min(p[1] for p in total.box)
+    footers = [_line_center_y(line.box) for line in lines
+               if re.search(r"(?i)\bbank\s+of\s+ceylon\b", line.text)
+               and _line_center_y(line.box) > y + height]
+    center = y + (min(footers) - y) * 0.45 if footers else y + height * 1.6
+    half = max(24, height * 0.65)
+    left = max(0, min(p[0] for p in total.box) - height)
+    return [(left, max(0, center - half), image_width * 0.92, min(image_height, center + half))]
+
+
 def _recognize_impl(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
     settings = get_settings()
     if len(buf) > settings.max_upload_bytes:
@@ -1805,11 +1835,11 @@ def _recognize_impl(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
         if _is_unsupported_paper_deposit_form(lines):
             return {"success": False}
         if not orientation_checked:
-            orientation_checked = True
             rotation = _sideways_cdm_rotation(recognized, img.shape[1])
             if rotation is None:
-                rotation = _sideways_sampath_rotation(recognized, img.shape[1])
+                rotation = _sideways_sampath_rotation(lines, img.shape[1])
             if rotation is not None:
+                orientation_checked = True
                 img = cv2.rotate(img, rotation)
                 with stage("image_preprocess_sideways_cdm"):
                     variants = build_variants(img, fast_denoise=settings.fast_preprocessing)
@@ -1823,6 +1853,20 @@ def _recognize_impl(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
         unique = dedup_lines(lines)
 
     result = _extract_timed(unique, include_lines=False, pass_name="initial")
+    if ((result.fields or {}).get("TRANSACTION") == "CASH DEPOSIT CARDLESS"
+            and not (result.fields or {}).get("TRANSACTION STATUS")):
+        source = _variant_img(variants, "color_raw")
+        if source is not None:
+            height, width = source.shape[:2]
+            windows = _combank_cardless_status_windows(unique, width, height)
+            if windows:
+                with stage("ocr_combank_cardless_status"):
+                    extra = _run_cdm_direct_line_windows(_engine, source, windows)
+                if extra:
+                    probe = dedup_lines(unique + extra)
+                    candidate = _extract_timed(probe, include_lines=include_lines, pass_name="combank_cardless_status")
+                    if (candidate.fields or {}).get("TRANSACTION STATUS"):
+                        unique, result = probe, candidate
     if _is_frimi_transaction_summary(unique) and not (result.fields or {}).get("From account"):
         anchors = [line for line in unique if _norm_main_label(line.text) == "fromaccount"]
         windows = []

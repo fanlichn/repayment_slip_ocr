@@ -11,6 +11,72 @@ import pytest
 from app.ocr_engine import OcrLine
 from repayment_slip_ocr.extractor import extract
 
+
+def _combank_cash_deposit_cardless_lines():
+    return [
+        _lr("COMMERCIAL BANK", 500, 340, 900, 395),
+        _lr("Date", 250, 585, 360, 620), _lr("Time", 550, 590, 650, 625),
+        _lr("Seq#", 790, 585, 880, 620), _lr("13.08.2026", 285, 625, 445, 655),
+        _lr("12:44", 560, 630, 665, 660), _lr("109103", 760, 625, 870, 660),
+        _lr("TERMINAL ID: RMUTWAL1", 300, 690, 660, 740),
+        _lr("TRANSACTION", 250, 850, 470, 890),
+        _lr("CASH DEPOSIT CARDLESS", 600, 850, 1000, 890),
+        _lr("ACCOUNT NUMBER", 270, 930, 500, 965), _lr("01001096962", 610, 930, 810, 965),
+        _lr("ACCOUNT NAME", 270, 970, 500, 1005), _lr("LAK ARTHA SERVICES", 610, 970, 950, 1005),
+        _lr("NIC NUMBER", 270, 1010, 470, 1045), _lr("198205500552", 610, 1010, 830, 1045),
+        _lr("NARRATION", 270, 1090, 450, 1125), _lr("HD SURANGA", 610, 1090, 820, 1125, 0.90),
+        _lr("MD SURANGA", 610, 1091, 820, 1126, 0.97),
+        _lr("CASH DEPOSIT SUMMARY-", 270, 1160, 650, 1200),
+        _lr("5.000.00X1", 350, 1240, 700, 1280),
+        _lr("TOTAL5.00O.00LKR", 250, 1320, 684, 1377),
+        _lr("BANK OF CEYLON PLC", 494, 1523, 870, 1578),
+    ]
+
+
+def test_combank_cash_deposit_cardless_extracts_sequence_and_receipt_fields():
+    from repayment_slip_ocr.extractor import _is_combank_cash_deposit_cardless
+    lines = _combank_cash_deposit_cardless_lines()
+    assert _is_combank_cash_deposit_cardless(lines)
+    result = extract(lines, include_lines=True)
+    assert result.bank == "commercial_bank"
+    assert result.fields["SEQ#"] == "109103"
+    assert result.fields["ACCOUNT NUMBER"] == "01001096962"
+    assert result.fields["ACCOUNT NAME"] == "LAK ARTHA SERVICES"
+    assert result.fields["NIC NUMBER"] == "198205500552"
+    assert result.fields["TERMINAL ID"] == "RMUTWAL1"
+    assert result.fields["DEPOSIT AMOUNT"] == "5,000.00"
+    assert result.fields["Date & Time"] == "2026-08-13 12:44:00"
+    assert result.fields["NARRATION"] == result.fields["Remarks"] == "MD SURANGA"
+    assert result.amount == 5000
+    assert result.status is None
+    assert extract(lines + [_lr("TRANSACTION STATUS : SUCCESSFUI", 300, 1404, 1050, 1470)]).fields["TRANSACTION STATUS"] == "SUCCESSFUL"
+    assert not _is_combank_cash_deposit_cardless([line for line in lines if line.text != "COMMERCIAL BANK"])
+
+
+def test_combank_cardless_status_is_rechecked_in_the_bounded_row(monkeypatch):
+    import numpy as np
+    from repayment_slip_ocr import main
+    lines = _combank_cash_deposit_cardless_lines()
+    image = np.zeros((1623, 1200, 3), dtype=np.uint8)
+
+    class FakeEngine:
+        def recognize(self, image):
+            return lines
+
+    monkeypatch.setattr(main, "_engine", FakeEngine())
+    monkeypatch.setattr(main, "load_image", lambda buf: image)
+    monkeypatch.setattr(main, "build_variants", lambda img, **kwargs: [{"name": "color_raw", "img": img}])
+    calls = []
+    def recognize_status(engine, source, windows):
+        calls.append(windows)
+        return [_lr("TRANSACTION STATUS : SUCCESSFUL", 300, 1404, 1050, 1470)]
+    monkeypatch.setattr(main, "_run_cdm_direct_line_windows", recognize_status)
+    response = main._recognize_impl(b"image", include_lines=True)
+    assert calls and 1400 < calls[0][0][1] < 1420
+    assert response["TRANSACTION STATUS"] == "SUCCESSFUL"
+    assert response["SEQ#"] == "109103"
+    assert response["bank"] == "COMMERCIAL_BANK"
+
 def test_cdb_self_receipt_ignores_watermark_and_preserves_masked_account():
     lines = [
         _lr("Self", 100, 195, 260, 240),
@@ -506,6 +572,105 @@ def test_ndb_pay_from_payer_name_below_masked_account():
     result = extract(lines)
     assert result.fields["Payer Name"] == "KULATHUNGA R W K S R"
     assert result.payer.name == "KULATHUNGA R W K S R"
+
+
+def test_receiver_reference_ignores_duplicate_ocr_lines_and_preserves_continuation():
+    lines = [_lr("Transfer Successful!", 100, 40, 500, 70), _lr("To", 200, 150, 250, 180),
+             _lr("Lak Artha", 180, 200, 300, 230), _lr("1001096962", 180, 240, 350, 270),
+             _lr("Commercial Bank PLC", 100, 300, 400, 330),
+             _lr("Receiver reference -0774539447", 100, 360, 480, 390),
+             _lr("Receiver Reference-0774539447", 101, 368, 481, 398),
+             _lr("0774539447", 280, 366, 480, 396),
+             _lr("Transaction reference -116739/163799470", 100, 450, 500, 480),
+             _lr("Beneficiary Notified", 120, 600, 400, 630)]
+    result = extract(lines)
+    assert result.bank == "commercial_bank"
+    assert result.fields["Receiver Reference"] == "0774539447"
+    assert result.references.receiver_ref == "0774539447"
+    assert "Receiver reference" not in result.fields["Receiver reference"]
+
+    standalone = [line for line in lines if "Receiver " not in line.text and line.text != "0774539447"]
+    standalone += [_lr("Receiver Reference", 100, 360, 280, 390),
+                   _lr("Receiver Reference 0777240951/921552092v", 100, 366, 480, 396),
+                   _lr("-0777240951/921552092v", 100, 400, 480, 430)]
+    assert extract(standalone).fields["Receiver Reference"] == "0777240951/921552092v"
+    only_inline_variant = [line for line in standalone if line.text != "-0777240951/921552092v"]
+    assert extract(only_inline_variant).fields["Receiver Reference"] == "0777240951/921552092v"
+
+
+def test_combank_success_screen_classifies_bank_without_notification_text():
+    lines = [_lr("Transfer Successful!", 100, 40, 500, 70), _lr("To", 200, 150, 250, 180),
+             _lr("Lak Artha", 180, 200, 300, 230), _lr("1001096962", 180, 240, 350, 270),
+             _lr("Commercial Bank PLC", 100, 300, 400, 330),
+             _lr("Receiver Reference -198636202743", 100, 360, 450, 390),
+             _lr("Transaction reference -116739/163799470", 100, 450, 500, 480)]
+    assert extract(lines).bank == "commercial_bank"
+    assert extract(lines + [_lr("HNB", 200, 10, 300, 30)]).bank != "commercial_bank"
+
+
+def test_sampath_refno_accepts_tilt_but_not_unrelated_values():
+    lines = [_lr("Sampath Bank PLC", 100, 20, 400, 50),
+             _lr("CARDLESS CASH DEPOSIT", 100, 100, 450, 130),
+             _lr("ATM ID", 100, 160, 200, 190), _lr("A0015581", 300, 160, 470, 190),
+             _lr("REFN0", 100, 500, 200, 530),
+             _lr("A001558120261203111845-03", 650, 550, 1050, 580)]
+    result = extract(lines)
+    assert result.fields["REFNO"] == "A001558120261203111845-03"
+    far = [line for line in lines if not line.text.startswith("A001558120")]
+    far.append(_lr("A001558120261203111845-03", 650, 800, 1050, 830))
+    assert "REFNO" not in extract(far).fields
+
+
+def test_ndb_payer_name_recovers_even_if_mask_ocr_is_missing():
+    lines = [_lr("NDB bank", 30, 20, 160, 50), _lr("Pay To", 30, 100, 150, 130),
+             _lr("Lak Artha", 400, 100, 550, 130), _lr("000911004008", 400, 140, 550, 170),
+             _lr("Pay From", 30, 210, 150, 240),
+             _lr("KULATHUNGA R W K S R", 330, 255, 550, 285),
+             _lr("Service Charge", 30, 310, 180, 340), _lr("Receipt ID", 30, 350, 180, 380)]
+    result = extract(lines)
+    assert result.fields["Payer Name"] == "KULATHUNGA R W K S R"
+    assert result.payer.account is None
+
+
+@pytest.mark.parametrize("account", ["********2040", "********4117"])
+def test_vishwa_source_account_recovers_shifted_masked_value(account):
+    lines = [_lr("VISHWA", 20, 20, 140, 50),
+             _lr("Source Account Number", 20, 100, 250, 130),
+             _lr(": " + account, 350, 121, 600, 151),
+             _lr("Amount", 20, 170, 150, 200), _lr("LKR 2,000.00", 350, 170, 600, 200)]
+    result = extract(lines)
+    assert result.fields["Source Account Number"] == account
+    assert result.payer.account == account
+
+
+def test_sideways_sampath_rotation_detects_later_preprocessing_variant(monkeypatch):
+    import cv2
+    import numpy as np
+    from repayment_slip_ocr import main
+
+    class FakeEngine:
+        calls = 0
+        def recognize(self, image):
+            self.calls += 1
+            if self.calls == 1:
+                return [_lr("Sampath Bank PLC", 100, 10, 120, 180),
+                        _lr("ATM ID", 120, 200, 140, 320)]
+            if self.calls == 2:
+                return [_lr("REFNO", 700, 50, 720, 170)]
+            return []
+
+    image = np.zeros((500, 1000, 3), dtype=np.uint8)
+    monkeypatch.setattr(main, "_engine", FakeEngine())
+    monkeypatch.setattr(main, "load_image", lambda buf: image)
+    monkeypatch.setattr(main, "build_variants", lambda img, **kwargs: [
+        {"name": "color", "img": img}, {"name": "enhanced", "img": img}])
+    rotations = []
+    real_rotate = cv2.rotate
+    monkeypatch.setattr(main.cv2, "rotate", lambda img, mode: (rotations.append(mode), real_rotate(img, mode))[1])
+    monkeypatch.setattr(main, "_extract_timed", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("done")))
+    with pytest.raises(RuntimeError, match="done"):
+        main._recognize_impl(b"image")
+    assert rotations == [cv2.ROTATE_90_CLOCKWISE]
 
 
 def test_frimi_reader_covers_logo_but_not_receipt_fields():

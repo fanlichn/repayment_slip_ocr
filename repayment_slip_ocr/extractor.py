@@ -2600,6 +2600,14 @@ def _detect_bank(lines) -> Optional[str]:
     # iPay 须抢在 HNB 之前：付款行常含 Hatton National
     if _is_ipay_receipt(lines):
         return "ipay"
+    if not re.search(r"\bhnb\b|hatton\s+national", full):
+        has_recipient = any(_norm_label(line.text) == "to" for line in lines)
+        has_references = bool(re.search(r"\breceiver\s*reference\b", full)
+                              and re.search(r"\btransaction\s*reference\b", full))
+        if (has_recipient and "commercial bank" in full and
+                ("beneficiary notified" in full or
+                 (re.search(r"\btransfer\s+success", full) and has_references))):
+            return "commercial_bank"
     if _is_hnb_notified_transfer_receipt(lines):
         return "hnb"
     if _is_hnb_app_receipt(lines):
@@ -4615,21 +4623,38 @@ def _repair_receiver_reference(fields, lines):
         pieces = [match.group(1).strip(" -:：")] if match.group(1).strip(" -:：") else []
         last_y = _line_center_y(anchor.box)
         height = max(p[1] for p in anchor.box) - min(p[1] for p in anchor.box)
+        anchor_right = max(p[0] for p in anchor.box)
         for line in ordered[i + 1:]:
             dy = _line_center_y(line.box) - last_y
-            if dy <= 2:
+            text = line.text.strip().strip(" -:：")
+            duplicate_label = re.match(r"(?i)^receiver\s*reference\s*[-:：]*\s*(.*)$", text)
+            if duplicate_label:
+                # A different OCR variant may include the value that was
+                # missing from the standalone label chosen as the anchor.
+                if not pieces and dy <= max(2, height * 0.6):
+                    inline = duplicate_label.group(1).strip(" -:：")
+                    if inline:
+                        pieces.append(inline)
+                continue
+            # Different preprocessing runs frequently place the same text a
+            # few pixels apart.  A value beside a standalone label is the one
+            # exception: it belongs to that row, not to the next one.
+            same_band = dy <= max(2, height * 0.6)
+            if same_band:
+                if not pieces and min(p[0] for p in line.box) >= anchor_right - 5 and text:
+                    pieces.append(text)
                 continue
             if dy > max(80, height * 2.5):
                 break
-            text = line.text.strip().strip(" -:：")
             if re.search(r"(?i)\b(?:transaction\s*reference|date\s*/?\s*time|beneficiary\s*notified)\b", text):
                 break
             if not text or _looks_like_label_text(text):
                 break
-            pieces.append(text)
+            if not any(_norm_label(text) == _norm_label(piece) for piece in pieces):
+                pieces.append(text)
             last_y = _line_center_y(line.box)
         if pieces:
-            value = " ".join(pieces)
+            value = re.sub(r"(?i)^(?:\s*receiver\s*reference\s*[-:：]*)+", "", " ".join(pieces)).strip(" -:：")
             fields["Receiver Reference"] = value
             fields["Receiver reference"] = value
         break
@@ -6192,21 +6217,35 @@ def _extract_ndb_receipt(lines, include_lines: bool) -> RepaymentResult:
     masked_match = re.search(r"[\*xX][\*xX\d\s]*\d{2,}", pay_from)
     payer_account = masked_match.group().strip() if masked_match else None
     payer_name = pay_from[masked_match.end():].strip() if masked_match else None
-    if payer_account and not payer_name:
-        anchors = [line for line in lines if _norm_label(line.text) == "payfrom"]
-        next_rows = [line for line in lines if _norm_label(line.text) == "servicecharge"]
+    if not payer_name or not payer_account:
+        anchors = [line for line in lines if re.match(r"(?i)^\s*pay\s*from\b", line.text)]
+        next_rows = [line for line in lines if _norm_label(line.text) in {"servicecharge", "dateandtime", "receiptid"}]
         for anchor in anchors:
             start = _line_center_y(anchor.box)
             end = min((_line_center_y(line.box) for line in next_rows
                        if _line_center_y(line.box) > start), default=float("inf"))
+            height = max(p[1] for p in anchor.box) - min(p[1] for p in anchor.box)
+            if not payer_account:
+                accounts = []
+                for line in lines:
+                    if (_line_center_x(line.box) <= _line_center_x(anchor.box)
+                            or not start - height <= _line_center_y(line.box) < end):
+                        continue
+                    text = line.text.strip().strip(":： ")
+                    if re.fullmatch(r"(?i)[*x\d][*x\d\s-]*\d{4,}", text):
+                        accounts.append(line)
+                if accounts:
+                    payer_account = max(accounts, key=lambda line: (line.confidence, len(line.text))).text.strip().strip(":： ")
             names = [line for line in lines
                      if start < _line_center_y(line.box) < end
                      and _line_center_x(line.box) > _line_center_x(anchor.box)
                      and re.fullmatch(r"[A-Za-z][A-Za-z .'-]{3,}", line.text.strip())
+                     and len(line.text.split()) >= 2
                      and not _looks_like_label_text(line.text)]
-            if names:
+            if not payer_name and names:
                 payer_name = _clean(min(names, key=lambda line: _line_center_y(line.box)).text)
-                fields["Pay From"] = f"{payer_account} {payer_name}"
+            if payer_name or payer_account:
+                fields["Pay From"] = " ".join(part for part in (payer_account, payer_name) if part)
                 break
     if payer_account:
         fields["Payer Account Number"] = payer_account
@@ -6265,7 +6304,8 @@ def _sampath_identifier_candidates(lines, label: str) -> dict[str, float]:
         inline = _value_after_label(anchor.text, label)
         if inline:
             add(inline, anchor.confidence)
-        if _norm_label(anchor.text) != label_norm:
+        anchor_norm = _norm_label(anchor.text)
+        if anchor_norm != label_norm and not (label == "REFNO" and anchor_norm == "refn0"):
             continue
         top = min(point[1] for point in anchor.box)
         bottom = max(point[1] for point in anchor.box)
@@ -6277,7 +6317,15 @@ def _sampath_identifier_candidates(lines, label: str) -> dict[str, float]:
             value_bottom = max(point[1] for point in value_line.box)
             overlap = min(bottom, value_bottom) - max(top, value_top)
             if overlap < 0.5 * min(bottom - top, value_bottom - value_top):
-                continue
+                # A photographed receipt can tilt enough that the distant
+                # value box no longer overlaps the short REFNO label box.
+                # Use this wider band only for the complete ATM reference.
+                value = value_line.text.strip()
+                dx = _line_center_x(value_line.box) - _line_center_x(anchor.box)
+                dy = abs(_line_center_y(value_line.box) - _line_center_y(anchor.box))
+                if (label != "REFNO" or not re.fullmatch(r"(?i)A\d{21}-\d{2}", value)
+                        or dy > max(bottom - top, 0.18 * dx)):
+                    continue
             add(value_line.text, value_line.confidence)
     return candidates
 
@@ -6312,6 +6360,41 @@ def _sampath_row_values(lines, label: str):
             overlap = min(bottom, value_bottom) - max(top, value_top)
             if overlap >= 0.5 * min(bottom - top, value_bottom - value_top):
                 yield other
+
+
+def _vishwa_source_accounts(lines, label):
+    """Find complete account readings close to the Vishwa source-account row."""
+    readings = []
+    row_labels = {"sourceaccountnumber", "sourceaccount", "amount", "transactionid", "dateandtime"}
+    for anchor in lines:
+        text = anchor.text.strip()
+        inline = _value_after_label(text, label)
+        candidates = []
+        if inline:
+            candidates.append((inline, 0.0, anchor.confidence))
+        if _norm_label(text) != _norm_label(label):
+            for value, distance, confidence in candidates:
+                cleaned = re.sub(r"^\s*\*?\s*[:：]\s*", "", value).strip()
+                if re.fullmatch(r"(?i)[*x\d][*x\d\s-]*\d{4,}", cleaned):
+                    readings.append((distance, confidence, cleaned))
+            continue
+        cy = _line_center_y(anchor.box)
+        height = max(p[1] for p in anchor.box) - min(p[1] for p in anchor.box)
+        right = max(p[0] for p in anchor.box)
+        next_y = min((_line_center_y(line.box) for line in lines
+                      if _norm_label(line.text) in row_labels and _line_center_y(line.box) > cy + height * 0.5),
+                     default=float("inf"))
+        for line in lines:
+            if line is anchor or min(p[0] for p in line.box) < right - 20:
+                continue
+            y = _line_center_y(line.box)
+            dy = abs(y - cy)
+            if dy > max(20, height * 1.0) or y >= (cy + next_y) / 2:
+                continue
+            value = re.sub(r"^\s*\*?\s*[:：]\s*", "", line.text).strip()
+            if re.fullmatch(r"(?i)[*x\d][*x\d\s-]*\d{4,}", value):
+                readings.append((dy / max(height, 1), line.confidence, value))
+    return readings
 
 
 def _sampath_recover_corroborated_total(lines, total_text: str) -> Optional[float]:
@@ -6695,6 +6778,98 @@ def _extract_peoples_bank_email(lines, include_lines):
     )
 
 
+def _is_combank_cash_deposit_cardless(lines) -> bool:
+    """Commercial Bank ATM layout with a reversed transaction description."""
+    full = " ".join(line.text for line in lines).lower()
+    return (bool(re.search(r"\bcommercial\s+bank\b", full))
+            and bool(re.search(r"\bcash\s+deposit\s+cardless\b", full))
+            and bool(re.search(r"\baccount\s+(?:number|name)\b", full)))
+
+
+def _extract_combank_cash_deposit_cardless(lines, include_lines: bool) -> RepaymentResult:
+    labels = ("ACCOUNT NUMBER", "ACCOUNT NAME", "NIC NUMBER", "NARRATION", "TRANSACTION STATUS")
+    fields = _receipt_row_values(lines, labels)
+    # Multiple OCR variants of the same row can differ by a few pixels.
+    # Prefer the most confident reading among values actually on that row.
+    for label in labels:
+        candidates = [line for line in _sampath_row_values(lines, label)
+                      if not _looks_like_label_text(line.text)]
+        if candidates:
+            fields[label] = _clean(max(candidates, key=lambda line: line.confidence).text)
+    account = re.sub(r"\s+", "", fields.get("ACCOUNT NUMBER", ""))
+    if re.fullmatch(r"\d{8,20}", account):
+        fields["ACCOUNT NUMBER"] = account
+    else:
+        fields.pop("ACCOUNT NUMBER", None)
+        account = None
+    fields["TRANSACTION"] = "CASH DEPOSIT CARDLESS"
+
+    for key, anchors, pattern in (
+        ("DATE", {"date"}, r"\d{1,2}[./-]\d{1,2}[./-]\d{4}"),
+        ("TIME", {"time", "tine"}, r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?"),
+        ("SEQ#", {"seq", "seg"}, r"\d{4,10}"),
+    ):
+        candidates = []
+        for anchor in lines:
+            if _norm_label(anchor.text) not in anchors:
+                continue
+            ax, ay = _line_center_x(anchor.box), _line_center_y(anchor.box)
+            height = max(p[1] for p in anchor.box) - min(p[1] for p in anchor.box)
+            width = max(p[0] for p in anchor.box) - min(p[0] for p in anchor.box)
+            for line in lines:
+                dx = abs(_line_center_x(line.box) - ax)
+                dy = _line_center_y(line.box) - ay
+                if (0 < dy <= max(100, height * 5) and dx <= max(100, width * 1.5)
+                        and re.fullmatch(pattern, line.text.strip())):
+                    candidates.append((dy, dx, -line.confidence, line.text.strip()))
+        if candidates:
+            fields[key] = min(candidates)[3]
+
+    terminal_candidates = []
+    for line in lines:
+        match = re.search(r"(?i)\bterminal\s*id\s*[:：]?\s*([a-z0-9-]{5,})", line.text)
+        if match:
+            terminal_candidates.append((line.confidence, match.group(1)))
+    terminal = max(terminal_candidates)[1] if terminal_candidates else None
+    if terminal:
+        fields["TERMINAL ID"] = terminal
+
+    totals = []
+    for line in lines:
+        match = re.fullmatch(r"(?i)\s*total\s*[:：]?\s*([\dOo.,\s]+)\s*(?:LKR)?\s*", line.text)
+        if match:
+            value = _parse_money(match.group(1).replace("O", "0").replace("o", "0"))
+            if value is not None and value > 0:
+                totals.append((line.confidence, value))
+    amount = max(totals)[1] if totals else None
+    if amount is not None:
+        fields["TOTAL"] = f"{amount:,.2f}"
+        fields["DEPOSIT AMOUNT"] = fields["TOTAL"]
+    dt = _parse_datetime(f"{fields.get('DATE', '')} {fields.get('TIME', '')}")
+    if dt:
+        fields["Date & Time"] = dt.replace("T", " ")
+    narration = fields.get("NARRATION")
+    if narration:
+        fields["Remarks"] = narration
+    for line in lines:
+        match = re.search(r"(?i)\btransaction\s*status\s*[:：-]?\s*(success(?:fu[l1i])?|failed|pending)\b", line.text)
+        if match:
+            fields["TRANSACTION STATUS"] = match.group(1)
+            break
+    status = _detect_status(fields.get("TRANSACTION STATUS", ""))
+    if status == "success":
+        fields["TRANSACTION STATUS"] = "SUCCESSFUL"
+    return RepaymentResult(
+        success=bool(amount is not None or account), doc_type="cash_deposit_slip",
+        bank="commercial_bank", status=status,
+        payee=PartyOut(name=fields.get("ACCOUNT NAME"), account=account, bank="Commercial Bank"),
+        amount=amount, total_debit=amount, datetime=dt, terminal_id=terminal,
+        references=ReferencesOut(remarks=narration), fields=fields,
+        lines=[OcrLineOut(text=line.text, confidence=line.confidence, box=line.box) for line in lines]
+              if include_lines else [],
+    )
+
+
 def extract(lines, include_lines: bool = False) -> RepaymentResult:
     warnings: List[str] = []
 
@@ -6704,6 +6879,8 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
         return _extract_peoples_bank_email(lines, include_lines)
     if _is_peoples_web_transfer(lines):
         return _extract_peoples_web_transfer(lines, include_lines)
+    if _is_combank_cash_deposit_cardless(lines):
+        return _extract_combank_cash_deposit_cardless(lines, include_lines)
     if _is_cdb_self_receipt(lines):
         return _extract_cdb_self_receipt(lines, include_lines)
     if _is_combank_qplus_receipt(lines):
@@ -7140,15 +7317,11 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
     fields = _normalize_money_fields(fields)
     if bank == "vishwa":
         for key in ("Source Account Number", "Source Account"):
-            candidates = []
-            for line in _sampath_row_values(lines, key):
-                value = re.sub(r"^\s*\*?\s*[:：]\s*", "", line.text).strip()
-                if re.fullmatch(r"(?i)[*x\d][*x\d\s-]*\d{4,}", value):
-                    candidates.append((line.confidence, value))
+            candidates = _vishwa_source_accounts(lines, key)
             value = str(fields.get(key) or "")
             value = re.sub(r"^\s*\*?\s*[:：]\s*", "", value).strip()
             if candidates:
-                value = max(candidates)[1]
+                value = min(candidates, key=lambda item: (item[0], -item[1], -len(item[2])))[2]
             if re.fullmatch(r"(?i)[*x\d][*x\d\s-]*\d{4,}", value):
                 fields[key] = value
                 payer.account = value

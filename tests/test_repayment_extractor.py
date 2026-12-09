@@ -12,6 +12,52 @@ from app.ocr_engine import OcrLine
 from repayment_slip_ocr.extractor import extract
 
 
+def test_cdm_ocr_account_label_beats_longer_numeric_narration():
+    lines = [
+        _lr("COMMERCIAL BANK OF CEYLON PLC", 200, 100, 1000, 150),
+        _lr("TRANSACTION", 200, 500, 500, 550),
+        _lr("CARDLESS DEPOSIT", 600, 500, 1050, 550),
+        _lr("ACC0UNTNUMBER:1001096962", 200, 620, 1000, 675, 0.964),
+        _lr("ACC0UNT NUMBER1001096962", 200, 622, 1000, 677, 0.972),
+        _lr("ACC0UNT NUHBER: 1001096962", 200, 624, 1000, 679, 0.970),
+        _lr("CUSTOMER NAME :LAK ARTHA SERVICES", 200, 740, 1100, 795),
+        _lr("NARRAT10N: 198121601636", 200, 900, 900, 955, 0.982),
+        _lr("MOBILE NO. :", 200, 1040, 500, 1095),
+        _lr("DEPOSIT AMOUNT: LKR 5,000.00", 200, 1300, 1100, 1355),
+    ]
+    result = extract(lines)
+    assert result.fields["ACCOUNT NUMBER"] == "1001096962"
+    assert result.payee.account == "1001096962"
+    assert result.fields["NARRATION"] == "198121601636"
+    assert result.fields["Remarks"] == "198121601636"
+
+    # A complete, explicitly labelled different account must not be replaced
+    # by the commonly seen Lak Artha account or the numeric narration.
+    different = [line for line in lines if "ACC0UNT" not in line.text]
+    different.append(_lr("ACCOUNT NUMBER: 1234567890", 200, 620, 1000, 675))
+    different.append(_lr("1001096962", 200, 1450, 500, 1500))
+    assert extract(different).fields["ACCOUNT NUMBER"] == "1234567890"
+
+    # An unreadable account row must not make the narration an account.
+    missing = [line for line in lines if "ACC0UNT" not in line.text]
+    result = extract(missing)
+    assert "ACCOUNT NUMBER" not in result.fields
+    assert result.payee.account is None
+    assert result.fields["NARRATION"] == "198121601636"
+
+
+def test_cdm_account_equal_to_narration_is_retained_when_account_row_supports_it():
+    lines = [_lr("COMMERCIAL BANK", 100, 20, 400, 50),
+             _lr("CARDLESS DEPOSIT", 100, 100, 500, 130),
+             _lr("ACCOUNT NUMBER", 100, 200, 400, 230),
+             _lr("198121601636", 500, 200, 800, 230),
+             _lr("NARRATION: 198121601636", 100, 300, 800, 330),
+             _lr("DEPOSIT AMOUNT: LKR 5,000.00", 100, 400, 800, 430)]
+    result = extract(lines)
+    assert result.fields["ACCOUNT NUMBER"] == "198121601636"
+    assert result.payee.account == "198121601636"
+
+
 def _combank_cash_deposit_cardless_lines():
     return [
         _lr("COMMERCIAL BANK", 500, 340, 900, 395),
@@ -4978,3 +5024,344 @@ def test_ipay_hnb_payer_not_misclassified_as_hnb_app():
     assert r.fields["Recipient"] == "lak artha pvt Itd"
     assert r.fields["Status"] == "SUCCESS"
     assert r.fields["Transaction ID"] == "2026103012043700001"
+
+
+def test_cdm_dropped_decimal_points_do_not_inflate_denominations_or_total():
+    """CDM 纸币明细丢小数点（10000/50000/300000/310000）不得放大 100 倍成 610,000。"""
+    lines = [
+        _lr("COMMERCIAL BANK OF CEYLON PLC", 200, 917, 771, 983, 0.90),
+        _lr("KOTAHENA-CRM1 BR", 369, 989, 659, 1046, 0.93),
+        _lr("DATE", 180, 1100, 260, 1130, 0.99),
+        _lr("30/11/26", 184, 1138, 341, 1172, 0.99),
+        _lr("TIME", 400, 1100, 480, 1130, 0.99),
+        _lr("16:03", 402, 1132, 492, 1168, 0.88),
+        _lr("TERMINAL ID", 594, 1104, 789, 1151, 0.92),
+        _lr("RKOTAHE1HT", 594, 1152, 789, 1185, 0.95),
+        _lr("TRACE", 180, 1195, 290, 1230, 0.99),
+        _lr("6675", 398, 1195, 475, 1232, 1.00),
+        _lr("TRANSACTION", 180, 1290, 380, 1330, 0.99),
+        _lr("CARDLESS DEPOSIT", 460, 1290, 732, 1330, 0.97),
+        _lr("ACCOUNT NUMBER 1001096962", 180, 1350, 630, 1390, 0.95),
+        _lr("CUSTOMER NAME LAK ARTHA SERVICES", 180, 1410, 700, 1450, 0.95),
+        _lr("NOTES", 169, 1749, 276, 1784, 1.00),
+        _lr("VALUE", 324, 1736, 424, 1771, 0.98),
+        _lr("AMOUNT", 684, 1709, 786, 1753, 0.99),
+        _lr("1", 268, 1815, 282, 1838, 0.55),
+        _lr("10000", 429, 1791, 534, 1816, 0.99),
+        _lr("10000", 685, 1772, 785, 1808, 0.99),
+        _lr("100.00", 685, 1772, 785, 1808, 0.96),
+        _lr("6", 262, 1845, 282, 1868, 0.70),
+        _lr("50000", 424, 1821, 534, 1847, 0.99),
+        _lr("500.00", 421, 1821, 531, 1849, 0.88),
+        _lr("300000", 650, 1802, 782, 1838, 0.99),
+        _lr("3.00000", 648, 1800, 780, 1835, 0.93),
+        _lr("DEPOSIT AMOUNT", 169, 1906, 419, 1921, 0.92),
+        _lr("310000", 644, 1863, 781, 1892, 0.99),
+        _lr("3.100.00", 642, 1860, 781, 1892, 0.88),
+        _lr("TRANSACTION STATUS SUCCESSFUL", 180, 1950, 700, 1990, 0.95),
+    ]
+    r = extract(lines)
+    assert r.amount == 3100.0
+    assert r.fields["NOTES"] == "1 | 6"
+    assert r.fields["VALUE"] == "LKR 100.00 | LKR 500.00"
+    assert r.fields["AMOUNT"] == "100.00 | 3,000.00"
+    assert r.fields["DEPOSIT AMOUNT"].endswith("3,100.00")
+
+
+def test_cdm_fused_value_and_amount_with_left_noise_digit_recovers_deposit_amount():
+    """CDM 粘连行 '2LKR 1.000.002.000.00' 与 NOTES 左侧背景数字 '1' 不得把总额算成 1,002,002。"""
+    lines = [
+        _lr("COMMERCIAL BANK OF CEYLON PLC", 900, 900, 1900, 960, 0.98),
+        _lr("KANDY CITYCRM2BR", 1207, 1140, 1690, 1189, 1.00),
+        _lr("TRANSACTION", 959, 1665, 1280, 1714, 1.00),
+        _lr("CARDLESS DEPOSIT", 1396, 1638, 1855, 1711, 0.98),
+        _lr("ACCOUNT NUMBER: 1001096962", 963, 1767, 1685, 1813, 0.98),
+        _lr("CUSTOMER NAME :LAK ARTHA SERVICES", 968, 1874, 1890, 1928, 0.99),
+        _lr("NOTES", 929, 2496, 1091, 2560, 1.00),
+        _lr("VALUE", 1178, 2500, 1340, 2564, 1.00),
+        _lr("AMOUNT", 1833, 2487, 2020, 2547, 1.00),
+        _lr("1", 716, 2551, 737, 2581, 1.00),  # 左侧背景噪点
+        _lr("2", 1069, 2620, 1108, 2671, 1.00),
+        _lr("LKR1.000.00", 1172, 2622, 1545, 2672, 0.97),
+        _lr("2.000.00", 1772, 2607, 2029, 2667, 1.00),
+        _lr("2LKR 1.000.002.000.00", 1031, 2612, 2173, 2749, 0.82),
+        _lr("KR1.000.002.000.", 1031, 2612, 2173, 2749, 0.62),
+        _lr("DEPOSIT AMOUNT:", 918, 2726, 1360, 2800, 0.99),
+        _lr("LKR", 1475, 2726, 1580, 2795, 1.00),
+        _lr("2.000.00", 1780, 2725, 2025, 2779, 0.98),
+        _lr("TRANSACTION STATUS", 1003, 2846, 1562, 2914, 1.00),
+        _lr("SUCCESSFUL", 1636, 2850, 1929, 2898, 0.99),
+    ]
+    r = extract(lines)
+    assert r.amount == 2000.0
+    assert r.fields["DEPOSIT AMOUNT"] == "LKR 2,000.00"
+    assert r.fields["NOTES"] == "2"
+    assert r.fields["VALUE"] == "LKR 1,000.00"
+    assert r.fields["AMOUNT"] == "2,000.00"
+
+
+def test_cdm_nonzero_cents_deposit_amount_prefers_consistent_breakdown_sum():
+    """现金存款机不可能存入 .03 分，明确明细 4×1,000=4,000 一致时覆盖 4,000.03。"""
+    lines = [
+        _lr("COMMERCIAL BANK OF CEYLON PLC", 200, 100, 900, 150, 0.99),
+        _lr("CARDLESS DEPOSIT", 400, 300, 800, 350, 0.99),
+        _lr("ACCOUNT NUMBER 1001096962", 200, 400, 800, 450, 0.99),
+        _lr("NOTES", 150, 700, 300, 740, 1.00),
+        _lr("VALUE", 400, 700, 560, 740, 1.00),
+        _lr("AMOUNT", 800, 700, 960, 740, 1.00),
+        _lr("4", 210, 780, 250, 820, 1.00),
+        _lr("LKR 1,000.00", 380, 780, 620, 820, 0.99),
+        _lr("4,000.00", 800, 780, 980, 820, 0.99),
+        _lr("DEPOSIT AMOUNT:", 150, 880, 450, 920, 0.99),
+        _lr("LKR", 550, 880, 630, 920, 0.99),
+        _lr("4,000.03", 800, 880, 980, 920, 0.95),
+        _lr("TRANSACTION STATUS SUCCESSFUL", 150, 980, 800, 1020, 0.99),
+    ]
+    r = extract(lines)
+    assert r.amount == 4000.0
+    assert r.fields["DEPOSIT AMOUNT"] == "LKR 4,000.00"
+
+
+def test_sampath_total_recovers_letter_zero_and_slight_x_overlap():
+    """Sampath TOTAL 框略微覆盖右侧 LKR5.000.00 且 inline 为 LKR 5,OOO.00 时正确提取 5,000.00。"""
+    lines = [
+        _lr("Sampath Bank PLC", 500, 200, 950, 250, 0.99),
+        _lr("DATE : 07-12-2026", 406, 878, 999, 931, 0.99),
+        _lr("TIME", 406, 959, 550, 1030, 0.99),
+        _lr("2:42 PM", 751, 959, 1001, 1030, 0.99),
+        _lr("CARDLESS CASH DEPOSIT", 1025, 1132, 1746, 1176, 1.00),
+        _lr("ACCOUNT NUMBER", 427, 1411, 950, 1458, 0.93),
+        _lr("000911004008", 1025, 1398, 1440, 1452, 1.00),
+        _lr("TOTAL", 476, 2329, 807, 2390, 0.99),
+        _lr("LKR5.000.00", 782, 2326, 1183, 2380, 0.92),
+        _lr("TOTAL : LKR 5,OOO.00", 469, 2326, 1186, 2383, 0.92),
+        _lr("STATUS", 476, 2400, 680, 2460, 0.99),
+        _lr("SUCCESS", 782, 2400, 1020, 2460, 0.99),
+    ]
+    r = extract(lines)
+    assert r.bank == "sampath_bank"
+    assert r.amount == 5000.0
+    assert r.fields["TOTAL"] == "5,000.00"
+
+
+def test_sampath_total_ignores_stray_digit_and_recovers_missing_decimal_via_denom_table():
+    """Sampath TOTAL 右侧杂点 '1' 被忽略，丢小数点的 LKR200000 经 DENON/OTY 明细表校验还原为 2,000.00。"""
+    lines = [
+        _lr("Sampath Bank PLC", 838, 403, 1195, 450, 0.96),
+        _lr("DATE", 597, 570, 693, 619, 1.00),
+        _lr("04-12-2026", 749, 574, 969, 619, 0.99),
+        _lr("CARDLESS CASH DEPOSIT", 984, 744, 1455, 792, 0.95),
+        _lr("ACCOUNT NUMBER", 589, 906, 893, 958, 0.94),
+        _lr("000911004008", 975, 915, 1245, 965, 0.98),
+        _lr("DENON", 584, 959, 702, 1014, 0.91),
+        _lr("OTY", 930, 969, 1007, 1020, 0.98),
+        _lr("AMOUNT", 1310, 975, 1455, 1028, 0.99),
+        _lr("0500", 585, 1020, 681, 1069, 0.91),
+        _lr("0002", 930, 1026, 1024, 1075, 0.99),
+        _lr("1000", 1357, 1037, 1455, 1086, 1.00),
+        _lr("1000", 587, 1073, 685, 1129, 0.99),
+        _lr("0001", 931, 1078, 1019, 1137, 0.99),
+        _lr("1000", 1353, 1089, 1455, 1149, 1.00),
+        _lr("TOTAL", 573, 1518, 682, 1582, 1.00),
+        _lr("LKR200000", 785, 1535, 1052, 1599, 0.99),
+        _lr("1", 1606, 1545, 1632, 1574, 0.91),
+        _lr("STATUS", 564, 1577, 699, 1644, 0.99),
+        _lr("SUCCESS", 783, 1593, 939, 1654, 0.99),
+    ]
+    r = extract(lines)
+    assert r.bank == "sampath_bank"
+    assert r.amount == 2000.0
+    assert r.fields["TOTAL"] == "2,000.00"
+
+
+def test_peoples_pay_wrapped_total_debit_and_polluted_fee_are_repaired():
+    """People's Pay 折行导致 Total debit 截断为 25 且首行碎片 '5,0' 粘到 Fee 末尾时，应正确修复为 25.00 与 5,025.00。"""
+    lines = [
+        _lr("PEOPLE'S BANK", 300, 100, 700, 180, 0.99),
+        _lr("Pay from", 100, 800, 350, 860, 0.99),
+        _lr("Bank", 100, 900, 250, 960, 0.99),
+        _lr("People's Bank", 600, 900, 1050, 960, 0.99),
+        _lr("Account No", 100, 1150, 420, 1230, 0.99),
+        _lr("068200*******46", 541, 1167, 1083, 1245, 1.00),
+        _lr("Pay to", 100, 1800, 350, 1860, 0.99),
+        _lr("Account No", 100, 2320, 420, 2400, 0.99),
+        _lr("1001096962", 643, 2334, 1083, 2405, 1.00),
+        _lr("Amount (LKR)", 129, 2611, 712, 2689, 0.99),
+        _lr("5,000.00", 782, 2616, 1076, 2677, 1.00),
+        _lr("Fee Amount (LKR )", 108, 3027, 739, 3111, 0.98),
+        _lr("25.00", 900, 3033, 1083, 3111, 1.00),
+        _lr("5,0", 980, 3130, 1080, 3190, 0.95),
+        _lr("Total debit amount (LKR) 25.", 117, 3217, 1076, 3295, 1.00),
+        _lr("Date & Time", 112, 3550, 450, 3628, 0.99),
+        _lr("2026/12/04", 696, 3561, 1066, 3622, 1.00),
+    ]
+    r = extract(lines)
+    assert r.bank == "peoples_bank"
+    assert r.amount == 5000.0
+    assert r.fee == 25.0
+    assert r.total_debit == 5025.0
+    assert r.fields["Fee Amount (LKR)"] == "25.00"
+    assert r.fields["Total debit amount (LKR)"] == "5,025.00"
+
+
+def test_wepay_payment_confirmation_email_extracts_all_fields():
+    """WePay 邮件确认截图应提取金额、时间、卡号、Payment ID 与 bank=wepay。"""
+    lines = [
+        _lr("Thank you for using WePay,", 87, 1358, 943, 1435, 0.97),
+        _lr("Payment Confirmation", 87, 1640, 629, 1688, 1.00),
+        _lr("Paid to:", 84, 1757, 245, 1805, 1.00),
+        _lr("Payment ID:", 84, 1819, 332, 1868, 1.00),
+        _lr("633709864436", 513, 1819, 819, 1859, 1.00),
+        _lr("Payment Date", 84, 1885, 372, 1924, 0.98),
+        _lr("2026-12-03 08:00:41.0", 516, 1885, 966, 1924, 1.00),
+        _lr("Account / Card", 87, 1950, 398, 1990, 0.99),
+        _lr("438149XX..XX6981", 516, 1947, 903, 1987, 1.00),
+        _lr("Amount:", 84, 2010, 262, 2058, 1.00),
+        _lr("3030.00 LKR", 513, 2013, 773, 2053, 1.00),
+        _lr("Status:", 78, 2067, 237, 2127, 1.00),
+        _lr("Successful", 507, 2076, 739, 2118, 1.00),
+        _lr("Reference:", 82, 2132, 305, 2187, 1.00),
+        _lr("N/A", 511, 2138, 600, 2181, 1.00),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "wepay"
+    assert r.amount == 3030.0
+    assert r.fields["Amount"] == "LKR 3,030.00"
+    assert r.fields["Payment ID"] == "633709864436"
+    assert r.fields["Account / Card"] == "438149XX..XX6981"
+    assert r.fields["Date & Time"] == "2026-12-03 08:00:41"
+    assert r.fields["Status"] == "Successful"
+
+
+def test_receipt_details_fund_transfer_successful_extracts_all_fields():
+    """Fund Transfer Successful! / Receipt Details 版式应提取金额、收付款方、账号与参考号。"""
+    lines = [
+        _lr("Fund Transfer Successful!", 43, 592, 1160, 658, 0.98),
+        _lr("Receipt Details", 435, 697, 762, 744, 1.00),
+        _lr("Amount", 511, 939, 692, 989, 1.00),
+        _lr("500.00 LKR", 317, 1011, 886, 1089, 0.99),
+        _lr("Paid From", 76, 1364, 299, 1420, 1.00),
+        _lr("P G", 1044, 1372, 1128, 1417, 0.88),
+        _lr("C A SAMARASINGHE", 664, 1447, 1122, 1498, 1.00),
+        _lr("0091 **** 7733", 788, 1525, 1125, 1581, 1.00),
+        _lr("Beneficiary", 76, 1683, 322, 1745, 1.00),
+        _lr("lak artha service pvt ltd", 606, 1689, 1111, 1736, 0.99),
+        _lr("1001096962", 848, 1770, 1125, 1817, 1.00),
+        _lr("Commercial Bank of Ceylon PLC", 430, 1853, 1119, 1900, 0.99),
+        _lr("Transaction ID", 75, 2089, 392, 2136, 1.00),
+        _lr("FT9407024", 868, 2089, 1122, 2136, 1.00),
+        _lr("Receiver Reference", 78, 2170, 502, 2217, 1.00),
+        _lr("asanka", 952, 2170, 1116, 2220, 1.00),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "commercial_bank"
+    assert r.amount == 500.0
+    assert r.fields["Amount"] == "LKR 500.00"
+    assert r.fields["Beneficiary Account Number"] == "1001096962"
+    assert r.fields["Beneficiary Name"] == "Lak Artha (Pvt) Ltd"
+    assert r.fields["Transaction ID"] == "FT9407024"
+    assert r.fields["Payer Account No"] == "0091 **** 7733"
+
+
+def test_centered_fund_transfer_receipt_card_extracts_all_fields():
+    """居中卡片式 Fund Transfer Receipt（LB Finance 等）应完整提取金额、时间、收付款方与参考号。"""
+    lines = [
+        _lr("Fund Transfer Receipt", 263, 392, 934, 453, 0.97),
+        _lr("LKR 500.00", 387, 586, 811, 645, 0.99),
+        _lr("Dec04, 202605:37PM", 387, 772, 813, 811, 0.96),
+        _lr("From", 539, 1030, 655, 1090, 1.00),
+        _lr("Welewaththe Gedara Alinda.", 216, 1139, 981, 1186, 0.99),
+        _lr("Jayaruk Bandara", 369, 1206, 831, 1261, 1.00),
+        _lr("********0259", 448, 1294, 749, 1354, 1.00),
+        _lr("To", 568, 1447, 629, 1495, 0.99),
+        _lr("Kasun", 506, 1538, 691, 1604, 1.00),
+        _lr("106016534792", 441, 1647, 764, 1686, 1.00),
+        _lr("LB FINANCE PLC", 424, 1739, 779, 1778, 1.00),
+        _lr("Txn Ref: SYMF202612041737309895920", 167, 2000, 1036, 2039, 1.00),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "lb_finance"
+    assert r.amount == 500.0
+    assert r.fields["Amount"] == "LKR 500.00"
+    assert r.fields["Date & Time"] == "2026-12-04 17:37:00"
+    assert r.fields["Beneficiary Account Number"] == "106016534792"
+    assert r.fields["Transaction Reference"] == "SYMF202612041737309895920"
+
+
+def test_sinhala_centered_transfer_receipt_extracts_amount_account_and_ref():
+    """僧伽罗语界面转账截图无英文标签时，仍应准确提取金额、收款账号、银行、参考号与日期。"""
+    lines = [
+        _lr("LKR 9,000.00", 248, 655, 907, 732, 0.98),
+        _lr("Lak Artha Pvt Ltd", 328, 978, 865, 1030, 1.00),
+        _lr("1001096962", 410, 1068, 790, 1128, 1.00),
+        _lr("Commercial Bank PLC", 288, 1328, 912, 1378, 0.99),
+        _lr("-0772216378 MMWT kumara", 193, 1632, 987, 1688, 1.00),
+        _lr("-1033499/164638220", 298, 1818, 882, 1868, 1.00),
+        _lr("C3cs as 6ea -08/12/2026 : 3.5", 222, 1920, 1195, 1980, 0.90),
+        _lr("Back", 140, 2285, 320, 2360, 1.00),
+        _lr("Recent", 852, 2288, 1092, 2358, 1.00),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "commercial_bank"
+    assert r.amount == 9000.0
+    assert r.fields["Amount"] == "LKR 9,000.00"
+    assert r.fields["Beneficiary Account Number"] == "1001096962"
+    assert r.fields["Beneficiary Name"] == "Lak Artha (Pvt) Ltd"
+    assert r.fields["Transaction Reference"] == "1033499/164638220"
+    assert r.fields["Date & Time"] == "2026-12-08 00:00:00"
+
+
+def test_vishwa_transfered_date_layout_detected_without_logo_text():
+    """Sampath Vishwa 底部 logo 仅认出 Sampath 且日期标签为 Transfered Date 时，仍识别为 vishwa 并解析时间。"""
+    lines = [
+        _lr("From Account", 398, 1734, 936, 1806, 0.98),
+        _lr("111157413396", 1842, 1665, 2443, 1750, 1.00),
+        _lr("To Account", 416, 2098, 838, 2175, 0.98),
+        _lr("000911004008", 1785, 2055, 2443, 2123, 1.00),
+        _lr("Bank", 421, 2305, 634, 2401, 1.00),
+        _lr("SAMPATH BANK PLC", 1537, 2224, 2394, 2292, 0.95),
+        _lr("Transfered Date", 434, 2683, 1025, 2755, 0.98),
+        _lr("01Dec 202617:57:23", 1569, 2661, 2464, 2743, 0.96),
+        _lr("Amount", 450, 3366, 760, 3472, 1.00),
+        _lr("LKR5,000.00", 1533, 3367, 2486, 3519, 0.95),
+        _lr("Sampath", 920, 3895, 1123, 3970, 0.99),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "vishwa"
+    assert r.amount == 5000.0
+    assert r.fields["To Account"] == "000911004008"
+    assert r.fields["Transfered Date"] == "2026-12-01 17:57:23"
+
+
+def test_sampath_upside_down_180_receipt_extracts_all_fields():
+    """180° 倒置的 Sampath 小票（TOTAL/REFNO 在顶部且标签在右侧）应自动翻转坐标完整提取。"""
+    lines = [
+        _lr("Sampath Bank PLC", 1307, 932, 2008, 1014, 0.97),
+        _lr("A000715120261130111009-01", 1067, 1101, 2150, 1178, 0.99),
+        _lr("REFNO", 2325, 1093, 2567, 1173, 1.00),
+        _lr(": SUCCESS", 1844, 1183, 2225, 1261, 0.95),
+        _lr("STATUS", 2286, 1184, 2567, 1252, 0.99),
+        _lr(": LKR 8.800.00", 1632, 1261, 2224, 1348, 0.98),
+        _lr("TOTAL", 2353, 1257, 2570, 1339, 1.00),
+        _lr(": 000911004008", 1093, 2220, 1721, 2283, 1.00),
+        _lr("ACCOUNT NUMBER", 2006, 2190, 2643, 2248, 1.00),
+        _lr(": LAK ARTHA SERVICES (P", 713, 2388, 1729, 2469, 0.99),
+        _lr("CUSTOMER NAME", 2069, 2362, 2656, 2417, 1.00),
+        _lr(": CARDLESS DEPOSIT", 943, 2584, 1730, 2638, 0.98),
+        _lr("TRANSACTION", 2157, 2532, 2669, 2599, 1.00),
+        _lr("DATE:30/11/2026", 1913, 2800, 2696, 2863, 0.98),
+        _lr("ATM ID :A0007151", 951, 2862, 1664, 2910, 0.96),
+        _lr("TRX ID :234208", 1027, 2762, 1655, 2819, 1.00),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "sampath_bank"
+    assert r.amount == 8800.0
+    assert r.fields["TOTAL"] == "8,800.00"
+    assert r.fields["ACCOUNT NUMBER"] == "000911004008"
+    assert r.fields["REFNO"] == "A000715120261130111009-01"

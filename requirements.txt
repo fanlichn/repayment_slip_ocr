@@ -7,6 +7,7 @@ pydantic-settings>=2.2,<3.0
 opencv-python-headless>=4.9,<5.0
 numpy==1.26.4
 pillow>=10.0,<11.0
+pillow-heif>=0.16,<1.0
 
 # OCR engine (CPU)
 paddlepaddle==2.6.2

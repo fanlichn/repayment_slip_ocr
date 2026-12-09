@@ -1761,6 +1761,30 @@ def _sideways_sampath_rotation(lines: List[OcrLine], image_width: int) -> Option
     return cv2.ROTATE_90_CLOCKWISE if difference > 0 else cv2.ROTATE_90_COUNTERCLOCKWISE
 
 
+def _sideways_seylan_rotation(lines: List[OcrLine], image_width: int) -> Optional[int]:
+    """Detect a sideways Seylan CDM slip from its vertical header and footer anchors."""
+    headers, body = [], []
+    has_seylan = False
+    for line in lines:
+        if not _is_tall_box(line.box):
+            continue
+        label = re.sub(r"[^a-z]", "", line.text.lower())
+        x = _line_center_x(line.box)
+        if "seylan" in label:
+            has_seylan = True
+            headers.append(x)
+        elif label in {"cashdeposit", "datetime", "cdmid", "transactionno"}:
+            headers.append(x)
+        elif "totaldeposit" in label or "transactionsuccessful" in label or "thankyou" in label:
+            body.append(x)
+    if not has_seylan or not headers or not body:
+        return None
+    difference = float(np.median(body) - np.median(headers))
+    if abs(difference) < image_width * 0.1:
+        return None
+    return cv2.ROTATE_90_CLOCKWISE if difference > 0 else cv2.ROTATE_90_COUNTERCLOCKWISE
+
+
 def _verify_cdm_account_conflict(engine, variants, conflict):
     """Confirm a conflicting account with two separately preprocessed crops."""
     anchor, candidates = conflict
@@ -1812,8 +1836,11 @@ def _recognize_impl(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
     if len(buf) > settings.max_upload_bytes:
         raise HTTPException(status_code=413, detail="文件过大")
     t0 = time.perf_counter()
-    with stage("image_decode", image_bytes=len(buf)):
-        img = load_image(buf)
+    try:
+        with stage("image_decode", image_bytes=len(buf)):
+            img = load_image(buf)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无法解码图片") from exc
     with stage("image_preprocess", width=img.shape[1], height=img.shape[0]):
         variants = build_variants(
             img, fast_denoise=settings.fast_preprocessing
@@ -1838,6 +1865,8 @@ def _recognize_impl(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
             rotation = _sideways_cdm_rotation(recognized, img.shape[1])
             if rotation is None:
                 rotation = _sideways_sampath_rotation(lines, img.shape[1])
+            if rotation is None:
+                rotation = _sideways_seylan_rotation(lines, img.shape[1])
             if rotation is not None:
                 orientation_checked = True
                 img = cv2.rotate(img, rotation)

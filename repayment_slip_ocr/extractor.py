@@ -2665,9 +2665,28 @@ def _detect_bank(lines) -> Optional[str]:
                 continue
             if m in full:
                 return bank
-    # Logo / 行名 OCR 漏读时，用 People's Pay 版式兜底
+    # Logo / 行名 OCR 漏读或向下滚动裁掉顶部时，用 People's Pay / Vishwa 版式特征兜底
     if _is_peoples_pay_layout(lines):
         return "peoples_bank"
+    if (
+        ("remarks - max 16" in full or "remarks-max 16" in full or "remarks -max 16" in full)
+        or (
+            re.search(r"total\s+debit\s+amount\s*\(\s*lkr\s*\)", full)
+            and "trace no" in full
+        )
+        or (
+            len(re.findall(r"\(\s*lkr\s*\)", full)) >= 2
+            and re.search(r"\b202\d{13}\b", full)
+        )
+    ):
+        return "peoples_bank"
+    if (
+        "source account" in full
+        and "beneficiary account" in full
+        and "beneficiary remarks" in full
+        and "beneficiary bank" in full
+    ):
+        return "vishwa"
     return None
 
 
@@ -6118,19 +6137,25 @@ def _is_dialog_pay_receipt(lines) -> bool:
     text = " ".join(line.text.lower() for line in lines)
     return bool(re.search(r"\bdialog\s+pay\b", text)) and all(
         re.search(pattern, text)
-        for pattern in (r"\btransaction\s+submitted\b", r"\btransfer\s+amount\b", r"\btransaction\s*id\b")
+        for pattern in (r"\btransaction\s+submitted\b", r"\b(?:transfer|total)\s+amount\b", r"\btransaction\s*id\b")
     )
 
 
 def _extract_dialog_pay_receipt(lines, include_lines: bool) -> RepaymentResult:
     labels = (
-        "Total Amount", "Transfer Amount", "Payment Method", "Bank", "Account Number",
-        "Account Holder's Name", "Date and Time", "Transaction ID",
+        "Total Amount", "Transfer Amount", "Amount", "Payment Method", "Bank", "To", "Account Number",
+        "Account Holder's Name", "Date and Time", "Remarks", "Transaction ID",
     )
     fields = _build_label_fields(lines, labels, same_row=True)
     if fields.get("Bank"):
         fields["Bank"] = re.sub(r"(?i)\bsampath\s*bank\s*plc\b", "Sampath Bank PLC", fields["Bank"])
     amount, fee, total = _extract_amounts(lines)
+    if amount is None and fields.get("Amount"):
+        amount = _parse_money(fields["Amount"])
+    if total is None and fields.get("Total Amount"):
+        total = _parse_money(fields["Total Amount"])
+    if amount is None and total is not None:
+        amount = total
     dt = _parse_datetime(fields.get("Date and Time", ""))
     if dt:
         fields["Date & Time"] = dt.replace("T", " ")
@@ -6163,10 +6188,10 @@ def _is_seylan_cash_deposit(lines) -> bool:
 
 def _extract_seylan_cash_deposit(lines, include_lines: bool) -> RepaymentResult:
     fields = {}
-    for label in ("SEQ#", "ATM", "REF#", "ACC NO", "NAME"):
+    for label in ("SEQ#", "ATM", "CDM ID", "REF#", "TRANSACTION NO", "ACC NO", "NAME"):
         value = _match_label_value(lines, [label])
         if value:
-            fields[label] = value
+            fields[label] = value.lstrip(":： ").strip()
 
     def right_values(label, pattern):
         matches = []
@@ -6180,22 +6205,35 @@ def _extract_seylan_cash_deposit(lines, include_lines: bool) -> RepaymentResult:
                 if min(point[0] for point in line.box) < right - 10:
                     continue
                 dy = abs(_line_center_y(line.box) - center_y)
-                if dy <= max(30.0, height * 1.5) and re.fullmatch(pattern, line.text.strip(), re.IGNORECASE):
-                    matches.append((dy, -line.confidence, line.text.strip()))
+                cleaned = line.text.strip().lstrip(":： ").strip()
+                if dy <= max(30.0, height * 1.5) and re.fullmatch(pattern, cleaned, re.IGNORECASE):
+                    matches.append((dy, -line.confidence, cleaned))
         return [value for _, _, value in sorted(matches)]
 
-    dates = right_values("DATE/TIME", r"\d{1,2}[./-]\d{1,2}[./-]\d{2,4}")
-    times = right_values("DATE/TIME", r"(?:[01]?\d|2[0-3]):[0-5]\d")
-    dt = _parse_datetime(f"{dates[0]} {times[0]}") if dates and times else None
-    if dt:
-        fields["Date & Time"] = dt.replace("T", " ")
+    dt_full = right_values("DATE/TIME", r"\d{2,4}[./-]\d{1,2}[./-]\d{2,4}\s+(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?")
+    dates = right_values("DATE/TIME", r"\d{1,4}[./-]\d{1,2}[./-]\d{2,4}")
+    times = right_values("DATE/TIME", r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?")
+    if dt_full:
+        dt = _parse_datetime(dt_full[0])
+    elif dates and times:
+        dt = _parse_datetime(f"{dates[0]} {times[0]}")
     elif dates:
         dt = _parse_datetime(dates[0])
-        if dt:
-            fields["Date & Time"] = dt.replace("T", " ")
+    else:
+        dt = None
+    if dt:
+        fields["Date & Time"] = dt.replace("T", " ")
 
-    totals = right_values("TOTAL DEPOSIT", r"(?:rs\.?\s*|lkr\s*)?\d[\d,. ]*[.,]\s*\d{2}")
-    amount = _parse_money(totals[0]) if totals else None
+    # 支持 "5 - Rs. 9,000.00" 或 "Rs. 9,000.00" 或同行 "Total Deposit: 5 - Rs. 9,000.00"
+    totals = right_values("TOTAL DEPOSIT", r"(?:\d+\s*[-–]\s*)?(?:rs\.?\s*|lkr\s*)?\d[\d,. ]*[.,]\s*\d{2}")
+    if not totals:
+        inline_tot = _match_label_value(lines, ["TOTAL DEPOSIT"])
+        if inline_tot:
+            totals = [inline_tot]
+    amount = None
+    if totals:
+        tot_clean = re.sub(r"^\s*\d+\s*[-–]\s*", "", totals[0])
+        amount = _parse_money(tot_clean)
     if amount is not None and 0 < amount < 50_000_000:
         fields["TOTAL DEPOSIT"] = f"{amount:,.2f}"
     else:
@@ -6203,6 +6241,10 @@ def _extract_seylan_cash_deposit(lines, include_lines: bool) -> RepaymentResult:
     status = _detect_status(" ".join(line.text for line in lines))
     if status == "success":
         fields["TRANSACTION STATUS"] = "SUCCESSFUL"
+    ref = fields.get("REF#") or fields.get("TRANSACTION NO")
+    if ref:
+        fields.setdefault("Payment Reference", ref)
+        fields.setdefault("Transaction Reference", ref)
     return RepaymentResult(
         success=bool(amount is not None or fields.get("ACC NO")),
         doc_type="cash_deposit_slip",
@@ -6212,7 +6254,7 @@ def _extract_seylan_cash_deposit(lines, include_lines: bool) -> RepaymentResult:
         amount=amount,
         total_debit=amount,
         datetime=dt,
-        references=ReferencesOut(transaction_id=fields.get("REF#")),
+        references=ReferencesOut(transaction_id=ref),
         fields=fields,
         lines=[OcrLineOut(text=l.text, confidence=l.confidence, box=l.box) for l in lines] if include_lines else [],
     )
@@ -6832,6 +6874,15 @@ def _extract_sampath_cash_deposit(lines, include_lines: bool) -> RepaymentResult
         date_only = _parse_datetime(date_value)
         if date_only:
             fields["Date & Time"] = date_only.replace("T", " ")
+    # 用 REFNO 中自带的 YYYYMMDDHHMMSS 时间戳交叉校验年份（如把 2026 误读为 2020）
+    refno_m = re.fullmatch(r"A\d{7}(20\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})-\d{2}", fields.get("REFNO", ""))
+    if refno_m and fields.get("Date & Time"):
+        ry, rm, rd, rh, rmin, rsec = refno_m.groups()
+        cur_dt = fields["Date & Time"]
+        if cur_dt[5:10] == f"{rm}-{rd}" and cur_dt[:4] != ry:
+            fixed_time = f"{rh}:{rmin}:{rsec}" if cur_dt.endswith("00:00:00") else cur_dt[11:]
+            fields["Date & Time"] = f"{ry}-{rm}-{rd} {fixed_time}"
+            combined = f"{ry}-{rm}-{rd}T{fixed_time}"
 
     status_value = fields.get("STATUS", "").upper()
     status = "success" if status_value in {"SUCCESS", "SUCCESSFUL"} else None
@@ -6912,8 +6963,17 @@ def _is_peoples_web_transfer(lines) -> bool:
 
 def _is_peoples_bank_email(lines) -> bool:
     text = " ".join(line.text.lower() for line in lines)
-    return ("greetings from people's bank" in text or "greetings from peoples bank" in text
-            or "interbank transfer to your account" in text)
+    return (
+        "greetings from people's bank" in text
+        or "greetings from peoples bank" in text
+        or "interbank transfer to your account" in text
+        or (
+            "instruction date" in text
+            and "transfer date" in text
+            and "total debit amount" in text
+            and "lankapay" in text
+        )
+    )
 
 
 def _is_peoples_leasing_touch(lines) -> bool:
@@ -7006,18 +7066,31 @@ def _extract_peoples_leasing_touch(lines, include_lines):
 
 
 def _extract_peoples_bank_email(lines, include_lines):
-    labels = ("Transfer Date", "Reference No.", "From", "To Account No.", "Amount",
-              "Payment Mode", "Bank Name", "Remark")
+    labels = (
+        "Instruction Date", "Transfer Date", "Reference No.", "From", "From Account No.",
+        "To Account No.", "Amount", "Transfer Amount", "Charges", "Total Debit Amount",
+        "Beneficiary Name", "Payment Mode", "Bank Name", "Beneficiary Bank Name",
+        "Beneficiary Branch Name", "Remark",
+    )
     fields = _receipt_label_fields(lines, labels)
     # OCR often detects the aligned colon as part of a separate value box.
     fields = {key: re.sub(r"^\s*(?:[:：]\s*)+", "", value).strip()
               for key, value in fields.items()}
-    dt = _parse_datetime(fields.get("Transfer Date", ""))
+    dt = _parse_datetime(fields.get("Transfer Date", "") or fields.get("Instruction Date", ""))
+    amount = _parse_money(fields.get("Transfer Amount", "") or fields.get("Amount", ""))
+    fee = _parse_money(fields.get("Charges", ""))
+    total = _parse_money(fields.get("Total Debit Amount", ""))
+    if total is None and amount is not None and fee is not None:
+        total = amount + fee
     return _receipt_result(
         lines, fields, bank="peoples_bank",
-        payer=PartyOut(name=fields.get("From")),
-        payee=PartyOut(account=fields.get("To Account No."), bank=fields.get("Bank Name")),
-        amount=_parse_money(fields.get("Amount", "")), fee=None, total=None, dt=dt,
+        payer=PartyOut(name=fields.get("From"), account=fields.get("From Account No.")),
+        payee=PartyOut(
+            name=fields.get("Beneficiary Name"),
+            account=fields.get("To Account No."),
+            bank=fields.get("Beneficiary Bank Name") or fields.get("Bank Name"),
+        ),
+        amount=amount, fee=fee, total=total, dt=dt,
         reference=fields.get("Reference No."), remarks=fields.get("Remark"),
         include_lines=include_lines,
     )
@@ -7119,13 +7192,17 @@ def _is_wepay_confirmation(lines) -> bool:
     blob = " ".join(ln.text.lower() for ln in lines)
     return (
         "wepay" in blob
-        and ("payment confirmation" in blob or "paymentconfirmation" in blob)
-        and ("payment id" in blob or "paymentid" in blob or "amount" in blob)
+        and any(k in blob for k in ("payment confirmation", "paymentconfirmation", "payment receipt", "paymentreceipt"))
+        and any(k in blob for k in ("payment id", "paymentid", "reference no", "amount"))
     )
 
 
 def _extract_wepay_confirmation(lines, include_lines: bool) -> RepaymentResult:
-    labels = ("Paid to", "Payment ID", "Payment Date", "Account / Card", "Amount", "Status", "Reference")
+    labels = (
+        "Paid to", "Payment ID", "Payment Date", "Account / Card", "Amount", "Status", "Reference",
+        "AMOUNT", "TRACE NO", "REFERENCE NO", "DATE", "TRANSACTION STATUS", "TYPE",
+        "DEBIT INSTRUMENT", "DESCRIPTION", "PAYEE NAME", "TRANSACTION REFERENCE",
+    )
     fields = _build_label_fields(lines, labels, same_row=True)
     # 兼容 OCR 去掉冒号或空格（如 "PaymentID:" / "Account/Card:"）
     ordered = _sorted_by_y(lines)
@@ -7135,7 +7212,14 @@ def _extract_wepay_confirmation(lines, include_lines: bool) -> RepaymentResult:
         "accountcard": "Account / Card",
         "amount": "Amount",
         "status": "Status",
+        "transactionstatus": "Status",
         "reference": "Reference",
+        "referenceno": "Reference No",
+        "traceno": "Trace No",
+        "date": "Date",
+        "debitinstrument": "Account / Card",
+        "payeename": "Payee Name",
+        "description": "Description",
         "paidto": "Paid to",
     }
     for i, ln in enumerate(ordered):
@@ -7144,26 +7228,37 @@ def _extract_wepay_confirmation(lines, include_lines: bool) -> RepaymentResult:
             continue
         val = _value_to_right(i, ordered, ln)
         if val:
-            fields[key] = val.strip()
-    if fields.get("Reference", "").strip().upper() in {"N/A", "NA", "-"}:
-        fields.pop("Reference", None)
-    amount = _parse_money(fields.get("Amount", ""))
+            fields[key] = val.strip().lstrip(":： ").strip()
+    for rk in ("Reference", "TRANSACTION REFERENCE"):
+        if fields.get(rk, "").strip().upper() in {"N/A", "NA", "-"}:
+            fields.pop(rk, None)
+    raw_amt = fields.get("Amount") or fields.get("AMOUNT") or ""
+    amount = _parse_money(raw_amt)
     if amount is not None:
         fields["Amount"] = f"LKR {amount:,.2f}"
-    dt = _parse_datetime(fields.get("Payment Date", ""))
+        fields.pop("AMOUNT", None)
+    dt = _parse_datetime(fields.get("Payment Date", "") or fields.get("DATE", "") or fields.get("Date", ""))
     if dt:
         fields["Date & Time"] = dt.replace("T", " ")
-    ref = fields.get("Payment ID")
+    ref = fields.get("Payment ID") or fields.get("REFERENCE NO") or fields.get("Reference No") or fields.get("TRACE NO")
     if ref:
         fields["Payment Reference"] = ref
         fields["Transaction Reference"] = ref
-    payer = PartyOut(account=fields.get("Account / Card"))
+    acct_card = fields.get("Account / Card") or fields.get("DEBIT INSTRUMENT")
+    payer = PartyOut(account=acct_card)
     payer.account_prefix, payer.account_last4 = _derive_account_parts(payer.account)
-    payee = PartyOut(name=fields.get("Paid to"))
+    payee_raw = fields.get("Paid to") or fields.get("PAYEE NAME") or fields.get("Payee Name")
+    payee_acct = payee_raw if payee_raw and re.fullmatch(r"\d{8,14}", payee_raw.strip()) else None
+    payee_name = None if payee_acct else payee_raw
+    if payee_acct:
+        fields["Beneficiary Account Number"] = payee_acct
+    payee = PartyOut(name=payee_name, account=payee_acct)
+    payee.account_prefix, payee.account_last4 = _derive_account_parts(payee.account)
     return _receipt_result(
         lines, fields, bank="wepay", payer=payer, payee=payee,
         amount=amount, fee=None, total=amount, dt=dt,
-        reference=ref, remarks=fields.get("Reference"), include_lines=include_lines,
+        reference=ref, remarks=fields.get("Reference") or fields.get("DESCRIPTION") or fields.get("Description"),
+        include_lines=include_lines,
     )
 
 
@@ -7475,13 +7570,333 @@ def _extract_sinhala_centered_transfer_receipt(lines, include_lines: bool) -> Re
     )
 
 
+def _is_seylan_mobile_receipt(lines) -> bool:
+    blob = " ".join(ln.text.lower() for ln in lines)
+    return (
+        ("transaction successful" in blob)
+        and ("receipt details" in blob)
+        and ("paid from" in blob)
+        and ("paid to" in blob)
+    )
+
+
+def _extract_seylan_mobile_receipt(lines, include_lines: bool) -> RepaymentResult:
+    ordered = _sorted_by_y(lines)
+    fields: dict = {"Status": "Success"}
+    row_fields = _build_label_fields(
+        lines,
+        ("Date/Time", "Beneficiary Reference", "Your Reference", "Transaction ID", "Amount"),
+        same_row=True,
+    )
+    fields.update(row_fields)
+    paid_from_y = next((_line_center_y(ln.box) for ln in ordered if _norm_label(ln.text) == "paidfrom"), None)
+    paid_to_y = next((_line_center_y(ln.box) for ln in ordered if _norm_label(ln.text) == "paidto"), None)
+    dt_y = next((_line_center_y(ln.box) for ln in ordered if _norm_label(ln.text) in {"datetime", "beneficiaryreference", "transactionid"}), None)
+
+    def _right_vals(y0, y1):
+        if y0 is None:
+            return []
+        end = y1 - 15 if y1 is not None else float("inf")
+        rows = []
+        for ln in ordered:
+            cy = _line_center_y(ln.box)
+            if cy < y0 - 25 or cy >= end:
+                continue
+            if _norm_label(ln.text) in {"paidfrom", "paidto"}:
+                continue
+            txt = ln.text.strip()
+            if not txt:
+                continue
+            if rows and abs(cy - rows[-1][0]) < 18:
+                if ln.confidence > rows[-1][1]:
+                    rows[-1] = (cy, ln.confidence, txt)
+            else:
+                rows.append((cy, ln.confidence, txt))
+        return [r[2] for r in rows]
+
+    payer_acct = None
+    payer_parts = []
+    for txt in _right_vals(paid_from_y, paid_to_y):
+        if re.search(r"[\*xX]{3,}", txt):
+            payer_acct = txt
+        elif txt.lower() not in {"savings", "current"}:
+            payer_parts.append(txt)
+    payer_name = " ".join(payer_parts).strip() or None
+    if payer_name:
+        fields["Paid From"] = payer_name
+    if payer_acct:
+        fields["Payer Account No"] = payer_acct
+
+    payee_acct = None
+    payee_bank = None
+    payee_parts = []
+    for txt in _right_vals(paid_to_y, dt_y):
+        if re.fullmatch(r"\d{8,16}", txt.replace(" ", "")):
+            payee_acct = txt.replace(" ", "")
+        elif re.search(r"(?i)\b(bank|plc|ceft|finance)\b", txt):
+            payee_bank = txt
+        else:
+            payee_parts.append(txt)
+    payee_name = " ".join(payee_parts).strip() or None
+    if payee_name and _looks_like_lak_artha_name(payee_name):
+        payee_name = "Lak Artha (Pvt) Ltd"
+    if payee_name:
+        fields["Beneficiary Name"] = payee_name
+    if payee_acct:
+        fields["Beneficiary Account Number"] = payee_acct
+    if payee_bank:
+        fields["Beneficiary Bank"] = payee_bank
+
+    amount = _parse_money(fields.get("Amount", ""))
+    if amount is not None:
+        fields["Amount"] = f"LKR {amount:,.2f}"
+    dt = _parse_datetime(fields.get("Date/Time", ""))
+    ref = fields.get("Transaction ID")
+    remarks = fields.get("Beneficiary Reference") or fields.get("Your Reference")
+    payer = PartyOut(name=payer_name, account=payer_acct)
+    payer.account_prefix, payer.account_last4 = _derive_account_parts(payer.account)
+    payee = PartyOut(name=payee_name, account=payee_acct, bank=payee_bank)
+    payee.account_prefix, payee.account_last4 = _derive_account_parts(payee.account)
+    return _receipt_result(
+        lines, fields, bank="seylan_bank", payer=payer, payee=payee,
+        amount=amount, fee=None, total=amount, dt=dt,
+        reference=ref, remarks=remarks, include_lines=include_lines,
+    )
+
+
+def _is_ipay_paid_card(lines) -> bool:
+    blob = " ".join(ln.text.lower() for ln in lines)
+    return (
+        "paid by" in blob
+        and "paid to" in blob
+        and "transaction id" in blob
+        and ("pay again" in blob or re.search(r"\bpaid\b", blob))
+    )
+
+
+def _extract_ipay_paid_card(lines, include_lines: bool) -> RepaymentResult:
+    ordered = _sorted_by_y(lines)
+    fields: dict = {"Status": "PAID"}
+    amount = None
+    dt = None
+    txn_y = next((_line_center_y(ln.box) for ln in ordered if _norm_label(ln.text) == "transactionid"), None)
+    for ln in ordered:
+        cy = _line_center_y(ln.box)
+        if txn_y is not None and cy >= txn_y:
+            break
+        if amount is None and re.search(r"(?i)\b(?:lkr|rs\.?)\s*\d", ln.text):
+            val = _parse_money(ln.text)
+            if val is not None and val >= 1:
+                amount = val
+                fields["Amount"] = f"LKR {amount:,.2f}"
+                continue
+        if dt is None:
+            parsed = _parse_datetime(re.sub(r"(?i)^(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s+", "", ln.text.strip()))
+            if parsed:
+                dt = parsed
+    row_fields = _build_label_fields(lines, ("Transaction ID",), same_row=True)
+    fields.update(row_fields)
+    paid_by_y = next((_line_center_y(ln.box) for ln in ordered if _norm_label(ln.text) == "paidby"), None)
+    paid_to_y = next((_line_center_y(ln.box) for ln in ordered if _norm_label(ln.text) == "paidto"), None)
+    pay_again_y = next((_line_center_y(ln.box) for ln in ordered if _norm_label(ln.text) == "payagain"), None)
+
+    def _vals_between(y0, y1):
+        if y0 is None:
+            return []
+        end = y1 - 20 if y1 is not None else float("inf")
+        out = []
+        for ln in ordered:
+            cy = _line_center_y(ln.box)
+            if cy < y0 - 25 or cy >= end:
+                continue
+            if _norm_label(ln.text) in {"paidby", "paidto"}:
+                continue
+            txt = ln.text.strip()
+            if txt:
+                out.append(txt)
+        return out
+
+    payer_acct = None
+    payer_bank = None
+    for txt in _vals_between(paid_by_y, paid_to_y):
+        if re.search(r"[\*xX]{3,}\d{3,}", txt):
+            payer_acct = txt
+        elif not payer_bank:
+            payer_bank = txt
+    if payer_bank:
+        fields["Paid by"] = payer_bank
+    if payer_acct:
+        fields["Payer Account No"] = payer_acct
+
+    payee_acct = None
+    payee_bank = None
+    for txt in _vals_between(paid_to_y, pay_again_y):
+        if re.fullmatch(r"\d{8,16}", txt.replace(" ", "")):
+            payee_acct = txt.replace(" ", "")
+        elif re.search(r"(?i)\b(bank|plc|finance)\b", txt):
+            payee_bank = txt
+    if payee_bank:
+        fields["Beneficiary Bank"] = payee_bank
+    if payee_acct:
+        fields["Beneficiary Account Number"] = payee_acct
+
+    ref = fields.get("Transaction ID")
+    payer = PartyOut(bank=payer_bank, account=payer_acct)
+    payer.account_prefix, payer.account_last4 = _derive_account_parts(payer.account)
+    payee = PartyOut(bank=payee_bank, account=payee_acct)
+    payee.account_prefix, payee.account_last4 = _derive_account_parts(payee.account)
+    return _receipt_result(
+        lines, fields, bank="ipay", payer=payer, payee=payee,
+        amount=amount, fee=None, total=amount, dt=dt,
+        reference=ref, remarks=None, include_lines=include_lines,
+    )
+
+
+def _is_nsb_pay_receipt(lines) -> bool:
+    blob = " ".join(ln.text.lower() for ln in lines)
+    return (
+        "payment details" in blob
+        and "fund transfer" in blob
+        and "paid using" in blob
+        and ("to account no" in blob or "to bank" in blob)
+    )
+
+
+def _extract_nsb_pay_receipt(lines, include_lines: bool) -> RepaymentResult:
+    labels = (
+        "Beneficiary Name", "Fee", "To Account No", "To Bank",
+        "Description", "Paid Using", "Transaction ID", "Customer Name",
+    )
+    fields = _build_label_fields(lines, labels, same_row=True)
+    ordered = _sorted_by_y(lines)
+    amount = None
+    ft_y = next((_line_center_y(ln.box) for ln in ordered if _norm_label(ln.text) == "fundtransfer"), None)
+    benef_y = next((_line_center_y(ln.box) for ln in ordered if _norm_label(ln.text) == "beneficiaryname"), None)
+    for ln in ordered:
+        cy = _line_center_y(ln.box)
+        if ft_y is not None and cy <= ft_y:
+            continue
+        if benef_y is not None and cy >= benef_y:
+            break
+        val = _parse_money(ln.text)
+        if val is not None and re.search(r"(?i)(?:rs\.?|lkr)\s*\d", ln.text):
+            amount = val
+            fields["Amount"] = f"LKR {amount:,.2f}"
+            break
+    fee = _parse_money(fields.get("Fee", ""))
+    if fee is not None:
+        fields["Fee"] = f"LKR {fee:,.2f}"
+    total = (amount + fee) if (amount is not None and fee is not None) else amount
+    payee_name = fields.get("Beneficiary Name")
+    if payee_name and _looks_like_lak_artha_name(payee_name):
+        payee_name = "Lak Artha (Pvt) Ltd"
+        fields["Beneficiary Name"] = payee_name
+    dt = _find_datetime(lines)
+    payer = PartyOut(name=fields.get("Customer Name"), account=fields.get("Paid Using"))
+    payer.account_prefix, payer.account_last4 = _derive_account_parts(payer.account)
+    payee = PartyOut(name=payee_name, account=fields.get("To Account No"), bank=fields.get("To Bank"))
+    payee.account_prefix, payee.account_last4 = _derive_account_parts(payee.account)
+    return _receipt_result(
+        lines, fields, bank="nsb", payer=payer, payee=payee,
+        amount=amount, fee=fee, total=total, dt=dt,
+        reference=fields.get("Transaction ID"), remarks=fields.get("Description"),
+        include_lines=include_lines,
+    )
+
+
+def _is_amana_transfer_receipt(lines) -> bool:
+    blob = " ".join(ln.text.lower() for ln in lines)
+    return "amana bank" in blob and "transfer confirmation" in blob
+
+
+def _extract_amana_transfer_receipt(lines, include_lines: bool) -> RepaymentResult:
+    labels = ("Amount", "Date & Time", "Purpose", "Receipt ID", "Status")
+    fields = _build_label_fields(lines, labels, same_row=True)
+    fields = {k: v.lstrip(":： ").strip() for k, v in fields.items()}
+    amount = _parse_money(fields.get("Amount", ""))
+    if amount is not None:
+        fields["Amount"] = f"LKR {amount:,.2f}"
+    dt = _parse_datetime(fields.get("Date & Time", ""))
+    payee_acct = None
+    payer_acct = None
+    for ln in lines:
+        txt = ln.text.strip()
+        if re.fullmatch(r"\d{8,14}", txt) and txt != fields.get("Receipt ID"):
+            payee_acct = txt
+        elif re.fullmatch(r"[Xx\*]{5,}\d{3,4}", txt):
+            payer_acct = txt
+    if payee_acct:
+        fields["Beneficiary Account Number"] = payee_acct
+    if payer_acct:
+        fields["Payer Account No"] = payer_acct
+    payer = PartyOut(account=payer_acct)
+    payer.account_prefix, payer.account_last4 = _derive_account_parts(payer.account)
+    payee = PartyOut(account=payee_acct)
+    payee.account_prefix, payee.account_last4 = _derive_account_parts(payee.account)
+    return _receipt_result(
+        lines, fields, bank="amana_bank", payer=payer, payee=payee,
+        amount=amount, fee=None, total=amount, dt=dt,
+        reference=fields.get("Receipt ID"), remarks=fields.get("Purpose"),
+        include_lines=include_lines,
+    )
+
+
+def _is_bank_sms_alert(lines) -> bool:
+    blob = " ".join(ln.text.lower() for ln in lines)
+    return "transfer of lkr" in blob and "ref" in blob and ("lankapay" in blob or "a/c" in blob)
+
+
+def _extract_bank_sms_alert(lines, include_lines: bool) -> RepaymentResult:
+    blob = " ".join(ln.text.strip() for ln in _sorted_by_y(lines))
+    fields: dict = {}
+    amount = None
+    m_amt = re.search(r"(?i)transfer\s+of\s+(?:lkr|rs\.?)\s*([\d,]+\.\d{2}|\d[\d,]*)", blob)
+    if m_amt:
+        amount = _parse_money(m_amt.group(1))
+        if amount is not None:
+            fields["Amount"] = f"LKR {amount:,.2f}"
+    payee_acct = None
+    m_acct = re.search(r"(?i)a/c\s*([0-9\*xX]{4,16})", blob)
+    if m_acct:
+        payee_acct = m_acct.group(1)
+        fields["Beneficiary Account Number"] = payee_acct
+    dt = None
+    m_dt = re.search(r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)", blob)
+    if m_dt:
+        dt = _parse_datetime(m_dt.group(1))
+    ref = None
+    m_ref = re.search(r"(?i)\bref\s+([A-Za-z0-9]{8,24})", blob)
+    if m_ref:
+        ref = m_ref.group(1)
+    if "successful" in blob.lower():
+        fields["Status"] = "Successful"
+    bank = "peoples_bank" if "1961" in blob else (_detect_bank(lines) or "")
+    payee = PartyOut(account=payee_acct)
+    payee.account_prefix, payee.account_last4 = _derive_account_parts(payee.account)
+    return _receipt_result(
+        lines, fields, bank=bank, payer=PartyOut(), payee=payee,
+        amount=amount, fee=None, total=amount, dt=dt,
+        reference=ref, remarks=None, include_lines=include_lines,
+    )
+
+
 def extract(lines, include_lines: bool = False) -> RepaymentResult:
     warnings: List[str] = []
 
     if _is_wepay_confirmation(lines):
         return _extract_wepay_confirmation(lines, include_lines)
+    if _is_seylan_mobile_receipt(lines):
+        return _extract_seylan_mobile_receipt(lines, include_lines)
     if _is_receipt_details_transfer(lines):
         return _extract_receipt_details_transfer(lines, include_lines)
+    if _is_ipay_paid_card(lines):
+        return _extract_ipay_paid_card(lines, include_lines)
+    if _is_nsb_pay_receipt(lines):
+        return _extract_nsb_pay_receipt(lines, include_lines)
+    if _is_amana_transfer_receipt(lines):
+        return _extract_amana_transfer_receipt(lines, include_lines)
+    if _is_bank_sms_alert(lines):
+        return _extract_bank_sms_alert(lines, include_lines)
     if _is_centered_fund_transfer_receipt(lines):
         return _extract_centered_fund_transfer_receipt(lines, include_lines)
     if _is_peoples_leasing_touch(lines):

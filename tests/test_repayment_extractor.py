@@ -5365,3 +5365,248 @@ def test_sampath_upside_down_180_receipt_extracts_all_fields():
     assert r.fields["TOTAL"] == "8,800.00"
     assert r.fields["ACCOUNT NUMBER"] == "000911004008"
     assert r.fields["REFNO"] == "A000715120261130111009-01"
+
+
+def test_seylan_cash_deposit_note_count_prefix_and_iso_datetime():
+    """Seylan CDM 凭条 '5 - Rs. 9,000.00' 与 '2026/12/08 16:13:51' 应完整提取。"""
+    lines = [
+        _lr("SEYLAN BANK PLC", 300, 40, 700, 80, 0.99),
+        _lr("CASH DEPOSIT", 350, 120, 650, 160, 0.99),
+        _lr("DATE/TIME", 80, 200, 240, 240, 0.99),
+        _lr(": 2026/12/08 16:13:51", 320, 200, 680, 240, 0.99),
+        _lr("CDM ID", 80, 250, 220, 290, 0.99),
+        _lr(": 13000001", 320, 250, 520, 290, 0.99),
+        _lr("TRANSACTION NO", 80, 300, 290, 340, 0.99),
+        _lr(": 202612081613760", 320, 300, 640, 340, 0.99),
+        _lr("ACCOUNT DETAILS", 300, 380, 650, 420, 0.99),
+        _lr("ACC NO", 80, 440, 220, 480, 0.99),
+        _lr(": **********08001", 320, 440, 640, 480, 0.99),
+        _lr("NAME", 80, 490, 200, 530, 0.99),
+        _lr(": LAK ARTHA SERVICES (PVT) LT", 320, 490, 820, 530, 0.99),
+        _lr("Total Deposit:", 80, 700, 290, 740, 0.99),
+        _lr("5 - Rs. 9,000.00", 340, 700, 680, 740, 0.99),
+        _lr("Transaction Successful", 250, 820, 680, 860, 0.99),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "seylan_bank"
+    assert r.amount == 9000.0
+    assert r.fields["TOTAL DEPOSIT"] == "9,000.00"
+    assert r.fields["Date & Time"] == "2026-12-08 16:13:51"
+    assert r.fields["TRANSACTION NO"] == "202612081613760"
+
+
+def test_sideways_seylan_rotation_detects_orientation():
+    import cv2
+    from repayment_slip_ocr.main import _sideways_seylan_rotation
+
+    lines = [
+        _lr("SEYLAN", 800, 100, 840, 320),
+        _lr("CASH DEPOSIT", 720, 120, 760, 360),
+        _lr("Total Deposit", 220, 120, 260, 360),
+    ]
+    assert _sideways_seylan_rotation(lines, 1000) == cv2.ROTATE_90_COUNTERCLOCKWISE
+
+
+def test_sampath_refno_repairs_misread_date_year():
+    """Sampath 日期年份误读为 2020 时，与 REFNO 内嵌时间戳 20261201 校验并修正。"""
+    lines = [
+        _lr("Sampath Bank PLC", 300, 20, 600, 50),
+        _lr("DATE", 20, 100, 100, 130), _lr("01-12-2020", 140, 100, 280, 130),
+        _lr("TRANSACTION", 20, 200, 200, 230), _lr("CARDLESS CASH DEPOSIT", 250, 200, 700, 230),
+        _lr("ACCOUNT NUMBER", 20, 260, 220, 290), _lr("000911004008", 250, 260, 470, 290),
+        _lr("TOTAL", 20, 500, 120, 530), _lr("LKR 2,000.00", 250, 500, 450, 530),
+        _lr("STATUS", 20, 540, 120, 570), _lr("SUCCESS", 250, 540, 400, 570),
+        _lr("REFNO", 20, 580, 120, 610), _lr("A090026120261201132317-03", 250, 580, 700, 610),
+    ]
+    r = extract(lines)
+    assert r.fields["Date & Time"] == "2026-12-01 13:23:17"
+
+
+def test_wepay_payment_receipt_layout_extracts_all_fields():
+    lines = [
+        _lr("Thank you for using WePay, Rikaaz", 80, 400, 900, 460),
+        _lr("Payment Receipt", 80, 520, 450, 570),
+        _lr("AMOUNT :", 80, 600, 280, 640), _lr("12019.00 LKR", 500, 600, 820, 640),
+        _lr("TRACE NO :", 80, 650, 280, 690), _lr("920948", 500, 650, 700, 690),
+        _lr("REFERENCE NO :", 80, 700, 340, 740), _lr("233817920948", 500, 700, 820, 740),
+        _lr("DATE :", 80, 750, 220, 790), _lr("04/12/2026 04:42 PM", 500, 750, 880, 790),
+        _lr("TRANSACTION STATUS :", 80, 800, 420, 840), _lr("Successful", 500, 800, 740, 840),
+        _lr("DEBIT INSTRUMENT :", 80, 850, 400, 890), _lr("438149XX..XX3650", 500, 850, 880, 890),
+        _lr("PAYEE NAME :", 80, 900, 320, 940), _lr("1001096962", 500, 900, 760, 940),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "wepay"
+    assert r.amount == 12019.0
+    assert r.fields["Amount"] == "LKR 12,019.00"
+    assert r.fields["Beneficiary Account Number"] == "1001096962"
+    assert r.fields["Date & Time"] == "2026-12-04 16:42:00"
+    assert r.fields["Transaction Reference"] == "233817920948"
+
+
+def test_seylan_mobile_banking_receipt_details_extracts_all_fields():
+    lines = [
+        _lr("Transaction Successful", 40, 120, 420, 160),
+        _lr("Receipt details", 40, 180, 260, 210),
+        _lr("Paid From", 40, 260, 180, 290),
+        _lr("M SALMAN FATHIMA SAFNA", 500, 290, 960, 320),
+        _lr("1390 1******9 120", 650, 330, 960, 360),
+        _lr("Paid To", 40, 410, 160, 440),
+        _lr("lak artha pvt ltd", 700, 410, 960, 440),
+        _lr("1001096962", 760, 450, 960, 480),
+        _lr("COMMERCIAL BANK - CEFT", 600, 490, 960, 520),
+        _lr("Date/Time", 40, 560, 180, 590), _lr("2026/12/07 10:56:49", 680, 560, 960, 590),
+        _lr("Beneficiary Reference", 40, 600, 280, 630), _lr("D74GYK", 820, 600, 960, 630),
+        _lr("Transaction ID", 40, 640, 220, 670), _lr("FT0029871621", 740, 640, 960, 670),
+        _lr("Amount", 40, 800, 160, 840), _lr("LKR 3,000.00", 720, 800, 960, 840),
+        _lr("SEYLAN MOBILE BANKING", 80, 900, 320, 950),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "seylan_bank"
+    assert r.amount == 3000.0
+    assert r.fields["Amount"] == "LKR 3,000.00"
+    assert r.fields["Beneficiary Account Number"] == "1001096962"
+    assert r.fields["Date & Time"] == "2026-12-07 10:56:49"
+    assert r.fields["Transaction Reference"] == "FT0029871621"
+
+
+def test_ipay_paid_card_extracts_all_fields():
+    lines = [
+        _lr("LKR 21,260.00", 240, 250, 760, 320),
+        _lr("Monday 07 December 2026 09:27AM", 200, 340, 800, 380),
+        _lr("PAID", 420, 400, 580, 440),
+        _lr("Transaction ID", 80, 520, 320, 560), _lr("2026120703571500002", 500, 520, 900, 560),
+        _lr("Paid by", 80, 600, 240, 640), _lr("Regional Development", 500, 600, 880, 640),
+        _lr("********6471", 500, 645, 760, 680),
+        _lr("Paid to", 80, 720, 240, 760), _lr("Commercial Bank PLC", 500, 720, 880, 760),
+        _lr("1001096962", 500, 765, 760, 800),
+        _lr("Pay Again", 350, 900, 650, 950),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "ipay"
+    assert r.amount == 21260.0
+    assert r.fields["Beneficiary Account Number"] == "1001096962"
+    assert r.fields["Transaction Reference"] == "2026120703571500002"
+
+
+def test_nsb_pay_dark_mode_receipt_extracts_all_fields():
+    lines = [
+        _lr("Payment Details", 100, 200, 400, 250),
+        _lr("FUND TRANSFER", 300, 340, 560, 380),
+        _lr("Rs. 1,000.00", 300, 400, 560, 450),
+        _lr("Beneficiary Name", 100, 480, 340, 520), _lr("lak artha services(pvt)ltd", 380, 480, 760, 520),
+        _lr("Fee", 100, 540, 200, 580), _lr("Rs. 25.00", 540, 540, 720, 580),
+        _lr("To Account No", 100, 600, 300, 640), _lr("****6962", 540, 600, 720, 640),
+        _lr("To Bank", 100, 660, 240, 700), _lr("Commercial Bank PLC", 420, 660, 740, 700),
+        _lr("Description", 100, 720, 260, 760), _lr("loan", 600, 720, 720, 760),
+        _lr("Paid Using", 100, 780, 260, 820), _lr("****1969 (satheeshkala)", 380, 780, 740, 820),
+        _lr("Transaction ID", 100, 840, 300, 880), _lr("1623986228", 500, 840, 720, 880),
+        _lr("Customer Name", 100, 900, 320, 940), _lr("muththaiya satheeskala", 380, 900, 740, 940),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "nsb"
+    assert r.amount == 1000.0
+    assert r.fee == 25.0
+    assert r.fields["To Account No"] == "****6962"
+    assert r.fields["Transaction Reference"] == "1623986228"
+
+
+def test_amana_bank_transfer_confirmation_extracts_all_fields():
+    lines = [
+        _lr("Amana Bank Transfer Confirmation", 200, 120, 800, 170),
+        _lr("XXXXXXXX002", 120, 360, 360, 400),
+        _lr("1001096962", 640, 360, 860, 400),
+        _lr("Amount", 220, 600, 380, 640), _lr(": LKR 13,300.00", 480, 600, 780, 640),
+        _lr("Date & Time", 220, 660, 420, 700), _lr(": 04-12-2026 6:28:08 PM", 480, 660, 860, 700),
+        _lr("Purpose", 220, 720, 380, 760), _lr(": safras 200010103829", 480, 720, 840, 760),
+        _lr("Receipt ID", 220, 780, 400, 820), _lr(": 29011924", 480, 780, 680, 820),
+        _lr("Status", 220, 840, 360, 880), _lr(": APPROVED", 480, 840, 700, 880),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "amana_bank"
+    assert r.amount == 13300.0
+    assert r.fields["Beneficiary Account Number"] == "1001096962"
+    assert r.fields["Date & Time"] == "2026-12-04 18:28:08"
+    assert r.fields["Transaction Reference"] == "29011924"
+
+
+def test_bank_sms_transfer_alert_extracts_all_fields():
+    lines = [
+        _lr("LANKAPAY - ONLINE", 80, 200, 500, 240),
+        _lr("Transfer of LKR 3000.00 to", 80, 250, 600, 290),
+        _lr("your A/C 1**962 on", 80, 300, 520, 340),
+        _lr("2026-12-07 11:35 Ref", 80, 350, 520, 390),
+        _lr("2612072469109737 is", 80, 400, 520, 440),
+        _lr("successful. CallCentre 1961", 80, 450, 600, 490),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "peoples_bank"
+    assert r.amount == 3000.0
+    assert r.fields["Beneficiary Account Number"] == "1**962"
+    assert r.fields["Date & Time"] == "2026-12-07 11:35:00"
+    assert r.fields["Transaction Reference"] == "2612072469109737"
+
+
+def test_dialog_pay_transaction_submitted_total_amount_layout():
+    lines = [
+        _lr("Transaction Submitted", 350, 200, 650, 240),
+        _lr("Total Amount", 50, 280, 240, 320), _lr("Rs. 5,050.00", 720, 280, 920, 320),
+        _lr("Amount", 50, 340, 180, 380), _lr("Rs. 5,050.00", 720, 340, 920, 380),
+        _lr("To", 50, 390, 120, 430), _lr("Commercial Bank of Ceylon PLC", 540, 390, 920, 430),
+        _lr("Account Number", 50, 440, 260, 480), _lr("1001096962", 740, 440, 920, 480),
+        _lr("Date and Time", 50, 490, 240, 530), _lr("03/12/2026 | 11:02 PM", 640, 490, 920, 530),
+        _lr("Remarks", 50, 540, 180, 580), _lr("6QWNEH", 780, 540, 920, 580),
+        _lr("Transaction ID", 50, 590, 240, 630), _lr("0117790", 780, 590, 920, 630),
+        _lr("Empower your finances with Dialog Pay", 120, 660, 860, 700),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "dialog_pay"
+    assert r.amount == 5050.0
+    assert r.fields["Account Number"] == "1001096962"
+    assert r.fields["Transaction Reference"] == "0117790"
+
+
+def test_peoples_bank_scrolled_email_extracts_all_fields():
+    lines = [
+        _lr("Instruction Date", 80, 150, 260, 200), _lr(": 2026-12-08 13:54", 300, 150, 600, 200),
+        _lr("Transfer Date", 80, 220, 260, 270), _lr(": 2026-12-08 13:54", 300, 220, 600, 270),
+        _lr("Reference No.", 80, 290, 260, 340), _lr(": 2612082480774486", 300, 290, 640, 340),
+        _lr("To Account No.", 80, 420, 260, 470), _lr(": 1**962", 300, 420, 460, 470),
+        _lr("Transfer Amount", 80, 490, 260, 540), _lr(": LKR 7887.00", 300, 490, 540, 540),
+        _lr("Charges", 80, 560, 220, 600), _lr(": LKR 25.00", 300, 560, 500, 600),
+        _lr("Total Debit Amount", 80, 620, 260, 670), _lr(": LKR 7912.00", 300, 620, 540, 670),
+        _lr("Payment Mode", 80, 760, 260, 810), _lr(": LANKAPAY - ONLINE", 300, 760, 620, 810),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "peoples_bank"
+    assert r.amount == 7887.0
+    assert r.fee == 25.0
+    assert r.total_debit == 7912.0
+    assert r.fields["Transaction Reference"] == "2612082480774486"
+
+
+def test_peoples_pay_scrolled_screen_detected_without_header():
+    lines = [
+        _lr("Bank Name", 100, 200, 300, 240), _lr("Commercial Bank PLC", 460, 200, 900, 240),
+        _lr("Account No", 100, 260, 300, 300), _lr("1001096962", 620, 260, 900, 300),
+        _lr("Amount ( LKR )", 100, 360, 380, 410), _lr("9,896.00", 720, 360, 900, 410),
+        _lr("Fee Amount ( LKR )", 100, 480, 420, 530), _lr("25.00", 780, 480, 900, 530),
+        _lr("Total debit amount ( LKR )", 100, 550, 520, 600), _lr("9,921.00", 720, 550, 900, 600),
+        _lr("Date & Time", 100, 680, 320, 730), _lr("2026/12/05 09:01:25", 500, 680, 900, 730),
+        _lr("Trace No", 100, 780, 280, 830), _lr("2026120500523603", 520, 780, 900, 830),
+        _lr("Remarks - Max 16 characters", 100, 880, 620, 930),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "peoples_bank"
+    assert r.amount == 9896.0
+    assert r.total_debit == 9921.0
+    assert r.fields["Trace No"] == "2026120500523603"

@@ -7,8 +7,37 @@ blur and low resolution.
 """
 from __future__ import annotations
 
+import io
+
 import cv2
 import numpy as np
+
+
+_HEIF_REGISTERED = False
+
+
+def _decode_with_pillow(buf: bytes) -> np.ndarray | None:
+    """Fallback decoder via Pillow (+ pillow-heif for iPhone HEIC/HEIF)."""
+    global _HEIF_REGISTERED
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return None
+    if not _HEIF_REGISTERED:
+        try:
+            import pillow_heif
+
+            pillow_heif.register_heif_opener()
+        except ImportError:
+            pass
+        _HEIF_REGISTERED = True
+    try:
+        with Image.open(io.BytesIO(buf)) as pil_img:
+            pil_img = ImageOps.exif_transpose(pil_img).convert("RGB")
+            rgb = np.asarray(pil_img)
+            return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    except Exception:
+        return None
 
 
 def load_image(buf: bytes) -> np.ndarray:
@@ -16,7 +45,9 @@ def load_image(buf: bytes) -> np.ndarray:
     arr = np.frombuffer(buf, np.uint8)
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if img is None:
-        raise ValueError("cannot decode image; expected JPEG/PNG/WebP etc.")
+        img = _decode_with_pillow(buf)
+    if img is None:
+        raise ValueError("cannot decode image; expected JPEG/PNG/WebP/HEIC etc.")
     return img
 
 

@@ -6188,7 +6188,7 @@ def _is_seylan_cash_deposit(lines) -> bool:
 
 def _extract_seylan_cash_deposit(lines, include_lines: bool) -> RepaymentResult:
     fields = {}
-    for label in ("SEQ#", "ATM", "CDM ID", "REF#", "TRANSACTION NO", "ACC NO", "NAME"):
+    for label in ("SEQ#", "ATM", "REF#", "TRANSACTION NO", "ACC NO", "NAME"):
         value = _match_label_value(lines, [label])
         if value:
             fields[label] = value.lstrip(":： ").strip()
@@ -6209,6 +6209,16 @@ def _extract_seylan_cash_deposit(lines, include_lines: bool) -> RepaymentResult:
                 if dy <= max(30.0, height * 1.5) and re.fullmatch(pattern, cleaned, re.IGNORECASE):
                     matches.append((dy, -line.confidence, cleaned))
         return [value for _, _, value in sorted(matches)]
+
+    cdm_ids = right_values("CDM ID", r"[A-Z0-9]{4,16}")
+    if cdm_ids:
+        fields["CDM ID"] = cdm_ids[0]
+    else:
+        cdm_val = _match_label_value(lines, ["CDM ID"])
+        if cdm_val:
+            cdm_clean = cdm_val.lstrip(":： ").strip()
+            if not re.search(r"\d{2,4}[./-]\d{1,2}[./-]\d{2,4}|\d{1,2}:\d{2}", cdm_clean):
+                fields["CDM ID"] = cdm_clean
 
     dt_full = right_values("DATE/TIME", r"\d{2,4}[./-]\d{1,2}[./-]\d{2,4}\s+(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?")
     dates = right_values("DATE/TIME", r"\d{1,4}[./-]\d{1,2}[./-]\d{2,4}")
@@ -6435,7 +6445,23 @@ def _extract_ndb_receipt(lines, include_lines: bool) -> RepaymentResult:
 def _is_sampath_cash_deposit(lines) -> bool:
     text = " ".join(line.text.lower() for line in lines)
     if not re.search(r"\bsampath\s+bank\b", text):
-        return False
+        # Motion-blurred sideways Sampath ATM receipts may drop the header word
+        # "Sampath Bank" while preserving Sampath's unique cardless ATM anchors.
+        other_bank = re.search(
+            r"\b(?:commercial\s+bank|seylan|bank\s+of\s+ceylon|people'?s\s+bank|hatton\s+national|hnb|nsb|dfcc|ndb|ntb)\b",
+            text,
+        )
+        has_sampath_ref = bool(re.search(r"\ba\d{7}\d{14}-\d{2}\b", text))
+        has_trx = bool(re.search(r"\btrx\s*id\b", text))
+        has_atm = bool(re.search(r"\batm\s*id\b|\ba\d{7}\b", text))
+        return (
+            not other_bank
+            and bool(re.search(r"\bcardless\s+cash\s+deposit\b", text))
+            and (has_trx or has_sampath_ref)
+            and has_atm
+            and bool(re.search(r"\btotal\b", text))
+            and bool(re.search(r"\bstatus\b", text))
+        )
     if re.search(r"\bcardless\s+(?:cash\s+)?deposit\b", text):
         return True
     # On a worn receipt the deposit word can be obscured. Require the bank,
@@ -6973,6 +6999,16 @@ def _is_peoples_bank_email(lines) -> bool:
             and "total debit amount" in text
             and "lankapay" in text
         )
+        or (
+            "lankapay" in text
+            and "charges" in text
+            and "exchange" in text
+            and "rate" in text
+            and "beneficiary" in text
+            and "payment" in text
+            and "mode" in text
+            and "transfer" in text
+        )
     )
 
 
@@ -7065,6 +7101,119 @@ def _extract_peoples_leasing_touch(lines, include_lines):
     )
 
 
+def _extract_peoples_bank_email_wrapped(lines) -> dict[str, str]:
+    """Parse People's Bank email confirmation tables when left-column labels wrap onto 2-3 lines."""
+    colon_xs = [
+        min(p[0] for p in line.box)
+        for line in lines
+        if line.box and re.match(r"^\s*[:：]", line.text)
+    ]
+    if not colon_xs:
+        return {}
+    val_x = sorted(colon_xs)[len(colon_xs) // 2]
+    all_ys = [_line_center_y(line.box) for line in lines if line.box]
+    max_y = max(all_ys) if all_ys else 1000.0
+
+    left_tokens: list[tuple[float, float, str, float]] = []
+    right_vals: list[tuple[float, float, str, float]] = []
+    for line in lines:
+        if not line.box:
+            continue
+        x0 = min(p[0] for p in line.box)
+        y0 = min(p[1] for p in line.box)
+        y1 = max(p[1] for p in line.box)
+        cy = (y0 + y1) / 2.0
+        if cy < 150:
+            continue
+        txt = line.text.strip()
+        if not txt or re.fullmatch(r"[-.:;•<>0-9]", txt):
+            continue
+        if re.search(r"(?i)\b(?:reply|forward)\b", txt):
+            continue
+        if x0 < val_x - 30:
+            if ":" in txt:
+                head, tail = txt.split(":", 1)
+                head = head.strip()
+                tail = tail.strip()
+                if head:
+                    left_tokens.append((cy, y0, head, line.confidence))
+                if tail:
+                    right_vals.append((cy, y0, tail, line.confidence))
+            else:
+                left_tokens.append((cy, y0, txt, line.confidence))
+        else:
+            cleaned = re.sub(r"^\s*(?:[:：]\s*)+", "", txt).strip()
+            if cleaned:
+                right_vals.append((cy, y0, cleaned, line.confidence))
+
+    # Deduplicate vertically overlapping OCR variants of the same left-column word.
+    left_tokens.sort(key=lambda t: (t[0], -t[3]))
+    dedup_left: list[tuple[float, float, str]] = []
+    for cy, y0, txt, _ in left_tokens:
+        norm = re.sub(r"[^a-z]", "", txt.lower())
+        if not norm:
+            continue
+        if dedup_left and abs(cy - dedup_left[-1][0]) < 22 and re.sub(r"[^a-z]", "", dedup_left[-1][2].lower()) == norm:
+            continue
+        dedup_left.append((cy, y0, norm))
+
+    patterns: list[tuple[tuple[str, ...], str]] = [
+        (("instruction", "date"), "Instruction Date"),
+        (("transfer", "date"), "Transfer Date"),
+        (("reference", "no"), "Reference No."),
+        (("from", "account", "no"), "From Account No."),
+        (("to", "account", "no"), "To Account No."),
+        (("transfer", "amount"), "Transfer Amount"),
+        (("charges",), "Charges"),
+        (("total", "debit", "amount"), "Total Debit Amount"),
+        (("exchange", "rate"), "Exchange Rate"),
+        (("beneficiary", "name"), "Beneficiary Name"),
+        (("payment", "mode"), "Payment Mode"),
+        (("beneficiary", "bank", "name"), "Beneficiary Bank Name"),
+        (("bank", "name"), "Beneficiary Bank Name"),
+        (("beneficiary", "branch", "name"), "Beneficiary Branch Name"),
+        (("branch", "name"), "Beneficiary Branch Name"),
+        (("remark",), "Remark"),
+        (("remarks",), "Remark"),
+    ]
+
+    matched_rows: list[tuple[float, float, str]] = []
+    i = 0
+    while i < len(dedup_left):
+        hit = None
+        for seq, label in patterns:
+            k = len(seq)
+            if i + k <= len(dedup_left) and tuple(t[2] for t in dedup_left[i : i + k]) == seq:
+                # Ensure consecutive wrapped words are vertically close (< 90px apart).
+                if all(abs(dedup_left[i + j + 1][0] - dedup_left[i + j][0]) < 90 for j in range(k - 1)):
+                    hit = (dedup_left[i][1], dedup_left[i + k - 1][0], label, k)
+                    break
+        if hit:
+            matched_rows.append((hit[0], hit[1], hit[2]))
+            i += hit[3]
+        else:
+            i += 1
+
+    # Deduplicate right-column values by vertical position, preferring longer/higher-confidence text.
+    right_vals.sort(key=lambda t: (t[0], -t[3], -len(t[2])))
+    dedup_right: list[tuple[float, str]] = []
+    for cy, _, txt, _ in right_vals:
+        if dedup_right and abs(cy - dedup_right[-1][0]) < 22:
+            if len(txt) > len(dedup_right[-1][1]):
+                dedup_right[-1] = (dedup_right[-1][0], txt)
+            continue
+        dedup_right.append((cy, txt))
+
+    out: dict[str, str] = {}
+    for idx, (y_top, y_bot, label) in enumerate(matched_rows):
+        y_low = y_top - 28
+        y_high = (matched_rows[idx + 1][0] - 12) if idx + 1 < len(matched_rows) else (y_bot + 120)
+        parts = [txt for cy, txt in dedup_right if y_low <= cy <= y_high]
+        if parts and label not in out:
+            out[label] = " ".join(parts).strip()
+    return _normalize_money_fields(out)
+
+
 def _extract_peoples_bank_email(lines, include_lines):
     labels = (
         "Instruction Date", "Transfer Date", "Reference No.", "From", "From Account No.",
@@ -7076,12 +7225,20 @@ def _extract_peoples_bank_email(lines, include_lines):
     # OCR often detects the aligned colon as part of a separate value box.
     fields = {key: re.sub(r"^\s*(?:[:：]\s*)+", "", value).strip()
               for key, value in fields.items()}
+    if not fields.get("Transfer Amount") or not fields.get("Reference No."):
+        wrapped = _extract_peoples_bank_email_wrapped(lines)
+        for key, value in wrapped.items():
+            if value and (not fields.get(key) or (key == "Remark" and len(value) > len(fields.get(key, "")))):
+                fields[key] = value
+    if fields.get("From", "").strip().lower() in {"to", "account", "no", "no."}:
+        fields.pop("From", None)
     dt = _parse_datetime(fields.get("Transfer Date", "") or fields.get("Instruction Date", ""))
     amount = _parse_money(fields.get("Transfer Amount", "") or fields.get("Amount", ""))
     fee = _parse_money(fields.get("Charges", ""))
     total = _parse_money(fields.get("Total Debit Amount", ""))
     if total is None and amount is not None and fee is not None:
         total = amount + fee
+        fields["Total Debit Amount"] = f"LKR {total:,.2f}"
     return _receipt_result(
         lines, fields, bank="peoples_bank",
         payer=PartyOut(name=fields.get("From"), account=fields.get("From Account No.")),

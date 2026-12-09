@@ -5610,3 +5610,90 @@ def test_peoples_pay_scrolled_screen_detected_without_header():
     assert r.amount == 9896.0
     assert r.total_debit == 9921.0
     assert r.fields["Trace No"] == "2026120500523603"
+
+
+def test_sampath_cardless_deposit_detected_with_blurred_header():
+    lines = [
+        _lr("thPC", 823, 864, 1247, 938),
+        _lr("DATE", 474, 1051, 620, 1119), _lr("08-12-2026", 650, 1051, 974, 1119),
+        _lr("ATM ID", 1072, 1078, 1254, 1132), _lr("A0003221", 1370, 1084, 1596, 1152),
+        _lr("TRX ID", 1074, 1148, 1298, 1200), _lr("556649", 1420, 1143, 1605, 1225),
+        _lr("TRANSACTION", 474, 1263, 807, 1345), _lr("CARDLESS CASH DEPOSIT", 973, 1276, 1581, 1352),
+        _lr("CUSTOMER NAME", 473, 1412, 854, 1476), _lr("LAK ARTHA SERVICES (P", 977, 1428, 1580, 1484),
+        _lr("ACCOUNT NUMBER", 465, 1480, 882, 1553), _lr("000911004008", 977, 1496, 1326, 1552),
+        _lr("QTY", 915, 1566, 1026, 1634), _lr("AMOUNT", 1406, 1568, 1584, 1628),
+        _lr("0500", 456, 1610, 601, 1694), _lr("0001", 921, 1636, 1044, 1696), _lr("500", 1481, 1640, 1588, 1712),
+        _lr("TOTAL", 437, 2284, 604, 2356), _lr("LKR500.00", 727, 2288, 1044, 2356),
+        _lr("STATUS", 429, 2364, 639, 2432), _lr("SUCCESS", 731, 2364, 953, 2432),
+        _lr("REFNO", 429, 2448, 600, 2508), _lr("A000322120261208115311-03", 735, 2448, 1473, 2504),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "sampath_bank"
+    assert r.amount == 500.0
+    assert r.fields["ACCOUNT NUMBER"] == "000911004008"
+    assert r.fields["ATM ID"] == "A0003221"
+    assert r.fields["TRX ID"] == "556649"
+    assert r.fields["REFNO"] == "A000322120261208115311-03"
+
+
+def test_peoples_bank_email_wrapped_left_column_labels():
+    lines = [
+        _lr("Transfer", 89, 503, 260, 553), _lr("Date", 87, 556, 190, 606),
+        _lr(": 2026-12-08 13:54", 312, 533, 675, 572),
+        _lr("Reference :", 88, 611, 338, 670), _lr("No.", 85, 666, 160, 721),
+        _lr("2612082480774486", 312, 667, 704, 717),
+        _lr("From", 88, 721, 203, 785), _lr("Account", 88, 777, 263, 834), _lr("No.", 85, 830, 160, 885),
+        _lr(": 2**644", 309, 786, 473, 825),
+        _lr("To", 87, 895, 147, 942), _lr("Account", 87, 945, 260, 992), _lr("No.", 85, 991, 160, 1046),
+        _lr(": 1**962", 306, 942, 473, 989),
+        _lr("Transfer", 87, 1056, 257, 1106), _lr("Amount", 87, 1108, 251, 1156),
+        _lr(": LKR 7887.00", 307, 1080, 583, 1134),
+        _lr("Charges", 85, 1166, 257, 1223), _lr(": LKR 25.00", 306, 1172, 534, 1220),
+        _lr("Exchange", 86, 1344, 287, 1404), _lr("Rate", 84, 1397, 185, 1447),
+        _lr(" :1.0000000", 262, 1360, 543, 1426),
+        _lr("Beneficiary : LAK ARTHA", 84, 1458, 563, 1509), _lr("Name", 87, 1517, 211, 1559),
+        _lr("SERVICES PVT LTD", 312, 1514, 678, 1553),
+        _lr("Payment", 84, 1572, 268, 1622), _lr("Mode", 84, 1622, 202, 1672),
+        _lr(": LANKAPAY -", 303, 1575, 571, 1622), _lr("ONLINE", 309, 1625, 467, 1675),
+        _lr("Beneficiary", 82, 1847, 303, 1901), _lr("Branch", 81, 1900, 228, 1950), _lr("Name", 80, 1947, 209, 2004),
+        _lr(": Head Office", 306, 1903, 554, 1950),
+        _lr("Remark", 81, 2039, 239, 2089), _lr(": NQQ9S5", 309, 2017, 499, 2064), _lr("711009121", 312, 2067, 534, 2114),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "peoples_bank"
+    assert r.amount == 7887.0
+    assert r.fee == 25.0
+    assert r.total_debit == 7912.0
+    assert r.fields["Transaction Reference"] == "2612082480774486"
+    assert r.fields["Date & Time"] == "2026-12-08 13:54:00"
+    assert r.fields["From Account No."] == "2**644"
+    assert r.fields["To Account No."] == "1**962"
+    assert r.fields["Beneficiary Name"] == "LAK ARTHA SERVICES PVT LTD"
+    assert r.fields["Remarks"] == "NQQ9S5 711009121"
+
+
+def test_seylan_cdm_id_ignores_adjacent_datetime():
+    lines = [
+        _lr("SEYLAN", 800, 915, 1541, 1049),
+        _lr("CASH DEPOSIT", 820, 1243, 1204, 1333),
+        _lr("DATE/TIME", 392, 1347, 696, 1437),
+        _lr(": 2026/12/08 16:19:19", 875, 1379, 1549, 1469),
+        _lr("CDM ID", 393, 1411, 601, 1497),
+        _lr("13000001", 937, 1452, 1191, 1520),
+        _lr("TRANSACTION NO:202612081619762", 388, 1475, 1419, 1609),
+        _lr("ACCOUNT DETAILS", 733, 1631, 1224, 1725),
+        _lr("ACC NO **********08001", 364, 1743, 1248, 1877),
+        _lr("NAME", 360, 1805, 516, 1915),
+        _lr(": LAK ARTHA SERVICES (PVT) LT", 650, 1831, 1677, 1957),
+        _lr("Total Deposit:", 308, 2475, 831, 2581),
+        _lr("4-Rs.400.00", 924, 2491, 1455, 2613),
+        _lr("Transaction Successful", 558, 2851, 1307, 2961),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "seylan_bank"
+    assert r.fields["CDM ID"] == "13000001"
+    assert r.fields["Date & Time"] == "2026-12-08 16:19:19"
+    assert r.amount == 400.0

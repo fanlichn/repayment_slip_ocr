@@ -621,6 +621,37 @@ def test_sampath_refno_accepts_tilt_but_not_unrelated_values():
     assert "REFNO" not in extract(far).fields
 
 
+def test_sampath_clipped_refno_label_uses_complete_atm_reference():
+    lines = [_lr("Sampath Bank PLC", 100, 20, 400, 50),
+             _lr("CARDLESS CASH DEPOSIT", 100, 100, 450, 130),
+             _lr("ATM ID", 100, 160, 200, 190), _lr("A0015581", 300, 160, 470, 190),
+             _lr("STATUS", 0, 500, 150, 530), _lr("SUCCESS", 300, 500, 450, 530),
+             _lr("A001558120261203111845-03", 300, 560, 900, 590, 0.98)]
+    assert extract(lines).fields["REFNO"] == "A001558120261203111845-03"
+    mismatch = [line for line in lines if line.text != "A0015581"]
+    mismatch.append(_lr("A0011111", 300, 160, 470, 190))
+    assert "REFNO" not in extract(mismatch).fields
+    ambiguous = lines + [_lr("A001558120261203111846-03", 300, 560, 900, 590, 0.97)]
+    assert "REFNO" not in extract(ambiguous).fields
+
+
+@pytest.mark.parametrize("total", ["LKR 9,400.00", "9.400.00", "LKR 9, 400.00"])
+def test_sampath_total_uses_amount_row_instead_of_status(total):
+    lines = [_lr("Sampath Bank PLC", 100, 20, 400, 50),
+             _lr("CARDLESS CASH DEPOSIT", 100, 100, 450, 130),
+             _lr("TOTAL", 100, 500, 220, 550),
+             _lr(total, 400, 482, 700, 532, 0.90),
+             _lr("SUCCESS", 400, 520, 650, 570, 0.999),
+             _lr("STATUS", 100, 555, 240, 605)]
+    result = extract(lines)
+    assert result.fields["TOTAL"] == "9,400.00"
+    assert result.amount == 9400.0
+    assert result.fields["STATUS"] == "SUCCESS"
+    missing = extract([line for line in lines if line.text != total])
+    assert "TOTAL" not in missing.fields
+    assert missing.amount is None
+
+
 def test_ndb_payer_name_recovers_even_if_mask_ocr_is_missing():
     lines = [_lr("NDB bank", 30, 20, 160, 50), _lr("Pay To", 30, 100, 150, 130),
              _lr("Lak Artha", 400, 100, 550, 130), _lr("000911004008", 400, 140, 550, 170),

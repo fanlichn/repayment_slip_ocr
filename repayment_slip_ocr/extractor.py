@@ -6362,6 +6362,33 @@ def _sampath_row_values(lines, label: str):
                 yield other
 
 
+def _sampath_total_value(lines) -> Optional[str]:
+    """Find an amount on the TOTAL row without accepting nearby status text."""
+    def valid(value):
+        text = str(value or "").strip()
+        return bool(re.fullmatch(
+            r"(?i)(?:(?:lkr|rs\.?)\s*)?\d[\d,.\s]*(?:\s*(?:lkr|rs\.?))?", text
+        )) and _parse_money(text) is not None
+
+    candidates = []
+    for anchor in lines:
+        inline = _value_after_label(anchor.text, "TOTAL")
+        if inline and valid(inline):
+            candidates.append((0.0, -anchor.confidence, inline))
+        if _norm_label(anchor.text) != "total":
+            continue
+        right = max(point[0] for point in anchor.box)
+        height = max(point[1] for point in anchor.box) - min(point[1] for point in anchor.box)
+        for line in lines:
+            if line is anchor or min(point[0] for point in line.box) < right - 20 or not valid(line.text):
+                continue
+            dx = _line_center_x(line.box) - _line_center_x(anchor.box)
+            dy = abs(_line_center_y(line.box) - _line_center_y(anchor.box))
+            if dy <= max(height, 0.12 * dx):
+                candidates.append((dy / max(height, 1), -line.confidence, line.text.strip()))
+    return min(candidates)[2] if candidates else None
+
+
 def _vishwa_source_accounts(lines, label):
     """Find complete account readings close to the Vishwa source-account row."""
     readings = []
@@ -6500,6 +6527,17 @@ def _extract_sampath_cash_deposit(lines, include_lines: bool) -> RepaymentResult
         fields.pop("STATUS", None)
     for key in ("TRX ID", "REFNO"):
         candidates = _sampath_identifier_candidates(lines, key)
+        has_refno_label = any(re.search(r"(?i)\brefn[o0]\b", line.text) for line in lines)
+        if key == "REFNO" and not candidates and not has_refno_label:
+            # The left edge can be clipped, leaving no REFNO label at all.
+            # Only accept complete ATM references actually present in OCR;
+            # the ATM ID, when readable, must agree with their prefix.
+            atm = str(fields.get("ATM ID", "")).upper()
+            for line in lines:
+                value = line.text.strip().upper()
+                if (re.fullmatch(r"A\d{21}-\d{2}", value)
+                        and (not re.fullmatch(r"A\d{7}", atm) or value.startswith(atm))):
+                    candidates[value] = max(candidates.get(value, 0.0), line.confidence)
         if candidates:
             identifier = _choose_sampath_identifier(
                 candidates, atm_id=str(fields.get("ATM ID", "")).upper() if key == "REFNO" else ""
@@ -6564,8 +6602,13 @@ def _extract_sampath_cash_deposit(lines, include_lines: bool) -> RepaymentResult
     if damaged_identifiers and re.search(r"(?i)\b[a-z]\.\s+[a-z]{2,}", fields.get("CUSTOMER NAME", "")):
         fields.pop("CUSTOMER NAME", None)
 
-    amount = _parse_money(fields.get("TOTAL", ""))
-    recovered = _sampath_recover_corroborated_total(lines, fields.get("TOTAL", ""))
+    total_value = _sampath_total_value(lines)
+    if total_value:
+        fields["TOTAL"] = total_value
+    else:
+        fields.pop("TOTAL", None)
+    amount = _parse_money(total_value or "")
+    recovered = _sampath_recover_corroborated_total(lines, total_value or "")
     if recovered is not None:
         amount = recovered
     elif amount == 0:

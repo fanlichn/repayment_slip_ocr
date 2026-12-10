@@ -2284,7 +2284,7 @@ _BANK_MARKERS = [
     ("union_bank", ("unionbank", "union bank of colombo", "ubgo", "ubgp", "ubgo trnx")),
     ("peoples_leasing", ("people's leasing", "peoples leasing")),
     ("peoples_bank", ("peoplespay", "people's pay", "people's bank", "people's")),
-    ("commercial_bank", ("cardless deposit", "combank", "transfer within", "e-receipt", "bank reference number", "sender's account number", "beneficiary notified", "cash credit slip")),
+    ("commercial_bank", ("cardless deposit", "caroless deposit", "commercialbank", "combank", "transfer within", "e-receipt", "bank reference number", "sender's account number", "beneficiary notified", "cash credit slip")),
     ("boc", ("bank of ceylon", "boc flex", "boc smartpay", "boc")),
     ("hnb", ("hnb",)),
     ("dfcc", ("dfcc bank", "dfcc")),
@@ -2465,7 +2465,7 @@ def _repair_boc_sender_name(fields: dict, lines) -> None:
         fields["Sender's Name"] = best[1]
 
 
-_CDM_MARKERS = ("cardless deposit",)
+_CDM_MARKERS = ("cardless deposit", "caroless deposit")
 _CDM_HEADER_NORMS = {"date", "time", "terminalid", "trace", "depositamount"}
 
 
@@ -4712,7 +4712,7 @@ def _is_plausible_reference(value: str) -> bool:
 def _build_dash_label_fields(lines, labels) -> dict:
     """解析「Label - value」/「Label: value」同行写法（HNB App / ComBank App）。
 
-    值为空时（如 \"Transaction Reference -\"）取正下方一行。
+    值为空时（如 \"Transaction Reference -\"）或标签本身无连接符时取右侧或正下方一行。
     """
     wanted = {_norm_label(lbl): lbl for lbl in labels}
     fields: dict = {}
@@ -4740,6 +4740,20 @@ def _build_dash_label_fields(lines, labels) -> dict:
             # 下方若是另一组 "Label: value"，不是当前空字段的值
             if value and re.match(r"^[A-Za-z][A-Za-z\s/&]{1,40}\s*[:：-]", value):
                 value = None
+        if value and value not in {"-", "–", "—"} and not _looks_like_label_text(value):
+            fields[key] = value
+    # 兜底：OCR 漏掉末尾 "-" / ":"（如独立 "Transaction Reference" 行），从右侧或下方取值
+    for i, ln in enumerate(ordered):
+        key = wanted.get(_norm_label(ln.text))
+        if key is None or key in fields:
+            continue
+        side = _value_to_right(i, ordered, ln)
+        value = _clean(side) if side else None
+        if not value or value in {"-", "–", "—"}:
+            below = _value_below(i, ordered, ln)
+            value = _clean(below) if below else None
+        if value and re.match(r"^[A-Za-z][A-Za-z\s/&]{1,40}\s*[:：-]", value):
+            value = None
         if value and value not in {"-", "–", "—"} and not _looks_like_label_text(value):
             fields[key] = value
     return fields
@@ -6210,6 +6224,16 @@ def _extract_seylan_cash_deposit(lines, include_lines: bool) -> RepaymentResult:
                     matches.append((dy, -line.confidence, cleaned))
         return [value for _, _, value in sorted(matches)]
 
+    seq_ids = right_values("SEQ#", r"\d{3,12}")
+    if seq_ids:
+        fields["SEQ#"] = seq_ids[0]
+    elif fields.get("SEQ#") and (
+        ":" in fields["SEQ#"]
+        or re.search(r"\d{1,2}[./-]\d{1,2}[./-]\d{2,4}", fields["SEQ#"])
+        or not re.search(r"\d{3,}", fields["SEQ#"])
+    ):
+        fields.pop("SEQ#", None)
+
     cdm_ids = right_values("CDM ID", r"[A-Z0-9]{4,16}")
     if cdm_ids:
         fields["CDM ID"] = cdm_ids[0]
@@ -6459,7 +6483,7 @@ def _is_sampath_cash_deposit(lines) -> bool:
             and bool(re.search(r"\bcardless\s+cash\s+deposit\b", text))
             and (has_trx or has_sampath_ref)
             and has_atm
-            and bool(re.search(r"\btotal\b", text))
+            and bool(re.search(r"\btotal(?:\b|(?=\s*(?:lkr|rs\.?|\d)))", text))
             and bool(re.search(r"\bstatus\b", text))
         )
     if re.search(r"\bcardless\s+(?:cash\s+)?deposit\b", text):
@@ -6517,7 +6541,7 @@ def _sampath_identifier_candidates(lines, label: str) -> dict[str, float]:
     return candidates
 
 
-def _choose_sampath_identifier(candidates: dict[str, float], *, atm_id: str = "") -> Optional[str]:
+def _choose_sampath_identifier(candidates: dict[str, float], *, atm_id: str = "", prefer_a_refno: bool = False) -> Optional[str]:
     if not candidates:
         return None
     # A matching ATM prefix can disambiguate OCR variants, without inventing
@@ -6525,6 +6549,10 @@ def _choose_sampath_identifier(candidates: dict[str, float], *, atm_id: str = ""
     matching = [value for value in candidates if atm_id and value.startswith(atm_id)]
     if len(matching) == 1:
         return matching[0]
+    if prefer_a_refno:
+        a_refs = [value for value in candidates if re.fullmatch(r"A\d{21}-\d{2}", value)]
+        if len(a_refs) == 1 and candidates[a_refs[0]] >= max(candidates.values()) - 0.02:
+            return a_refs[0]
     ranked = sorted(candidates.items(), key=lambda item: item[1], reverse=True)
     if len(ranked) > 1 and ranked[0][1] - ranked[1][1] < 0.02:
         return None
@@ -6576,6 +6604,12 @@ def _sampath_total_value(lines) -> Optional[str]:
     candidates = []
     for anchor in lines:
         inline = _value_after_label(anchor.text, "TOTAL")
+        if inline is None:
+            glued = re.match(
+                r"(?i)^\s*total\s*[:：]?\s*((?:lkr|rs\.?)\s*\d[\d,.\sOo]*)(?:\s*(?:lkr|rs\.?))?\s*$",
+                anchor.text.strip(),
+            )
+            inline = glued.group(1) if glued else None
         norm_inline = normalize_total(inline)
         if norm_inline:
             has_fmt = bool(re.search(r"(?i)lkr|rs\.?|[.,]\d{2}", norm_inline))
@@ -6772,6 +6806,83 @@ def _extract_sampath_cash_deposit(lines, include_lines: bool) -> RepaymentResult
             fields[key] = max(candidates, key=lambda item: item[0])[1]
         elif fields.get(key) and not valid(fields[key].strip().lstrip(":：").strip()):
             fields.pop(key, None)
+    # 粘连的 DATE09-12-2026 / ATE09-12-2026 与 TIME4:45PM 因无词边界会被 _value_after_label 漏掉
+    if not fields.get("DATE"):
+        date_glued = []
+        for line in lines:
+            m = re.match(r"(?i)^\s*(?:date|[cd]?ate)\s*[:：]?\s*(\d{1,2}[-./]\d{1,2}[-./]\d{2,4})\b", line.text.strip())
+            if m and _parse_datetime(m.group(1)):
+                date_glued.append((line.confidence, m.group(1)))
+        if date_glued:
+            fields["DATE"] = max(date_glued, key=lambda item: item[0])[1]
+    if not fields.get("DATE"):
+        txn_ys = [
+            _line_center_y(line.box)
+            for line in lines
+            if re.search(r"(?i)cardless\s+cash\s+deposit", line.text)
+        ]
+        max_hdr_y = min(txn_ys) if txn_ys else float("inf")
+        hdr_dates = []
+        for line in lines:
+            txt = line.text.strip()
+            if _line_center_y(line.box) < max_hdr_y and re.fullmatch(r"\d{1,2}[-./]\d{1,2}[-./]20\d{2}", txt):
+                parsed = _parse_datetime(txt)
+                if parsed:
+                    hdr_dates.append((line.confidence, parsed[:10], txt))
+        if hdr_dates:
+            refno_hdr = re.fullmatch(r"A\d{7}(20\d{2})(\d{2})(\d{2})\d{6}-\d{2}", fields.get("REFNO", ""))
+            if refno_hdr:
+                ry, rm, rd = refno_hdr.groups()
+                matched_hdr = [d for d in hdr_dates if d[1] == f"{ry}-{rm}-{rd}"]
+                if matched_hdr:
+                    fields["DATE"] = max(matched_hdr, key=lambda item: item[0])[2]
+            if not fields.get("DATE"):
+                fields["DATE"] = max(hdr_dates, key=lambda item: item[0])[2]
+    if not fields.get("TIME"):
+        time_glued = []
+        for line in lines:
+            m = re.match(r"(?i)^\s*time\s*[:：]?\s*((?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?\s*(?:am|pm)?)\s*$", line.text.strip())
+            if m:
+                time_glued.append((line.confidence, m.group(1).strip()))
+        if time_glued:
+            fields["TIME"] = max(time_glued, key=lambda item: item[0])[1]
+    # 褶皱小票把 ACCOUNT NUMBER / CUSTOMER NAME 标签读成 AGCOUNT NUMSER / CUSTOWER NANE 时，同行兜底
+    if not fields.get("ACCOUNT NUMBER"):
+        acct_cands = []
+        for anchor in lines:
+            if not re.search(r"(?i)a[cg]c[o0u].*num", anchor.text):
+                continue
+            top, bottom = min(p[1] for p in anchor.box), max(p[1] for p in anchor.box)
+            right = max(p[0] for p in anchor.box)
+            for other in lines:
+                if other is anchor or min(p[0] for p in other.box) < right - 20:
+                    continue
+                ot, ob = min(p[1] for p in other.box), max(p[1] for p in other.box)
+                if min(bottom, ob) - max(top, ot) < 0.5 * min(bottom - top, ob - ot):
+                    continue
+                val = other.text.strip().lstrip(":：").strip()
+                if re.fullmatch(r"\d{8,20}", val):
+                    acct_cands.append((other.confidence, val))
+        if acct_cands:
+            fields["ACCOUNT NUMBER"] = max(acct_cands, key=lambda item: item[0])[1]
+    if not fields.get("CUSTOMER NAME"):
+        name_cands = []
+        for anchor in lines:
+            if not re.search(r"(?i)(?:cust|cast)[o0w].*n[am]n[es]", anchor.text):
+                continue
+            top, bottom = min(p[1] for p in anchor.box), max(p[1] for p in anchor.box)
+            right = max(p[0] for p in anchor.box)
+            for other in lines:
+                if other is anchor or min(p[0] for p in other.box) < right - 20:
+                    continue
+                ot, ob = min(p[1] for p in other.box), max(p[1] for p in other.box)
+                if min(bottom, ob) - max(top, ot) < 0.5 * min(bottom - top, ob - ot):
+                    continue
+                val = other.text.strip().lstrip(":：").strip()
+                if _looks_like_lak_artha_name(val):
+                    name_cands.append((other.confidence, val))
+        if name_cands:
+            fields["CUSTOMER NAME"] = max(name_cands, key=lambda item: item[0])[1]
     atm_candidates = _sampath_identifier_candidates(lines, "ATM ID")
     if atm_candidates:
         atm = _choose_sampath_identifier(atm_candidates)
@@ -6808,7 +6919,9 @@ def _extract_sampath_cash_deposit(lines, include_lines: bool) -> RepaymentResult
                     candidates[value] = max(candidates.get(value, 0.0), line.confidence)
         if candidates:
             identifier = _choose_sampath_identifier(
-                candidates, atm_id=str(fields.get("ATM ID", "")).upper() if key == "REFNO" else ""
+                candidates,
+                atm_id=str(fields.get("ATM ID", "")).upper() if key == "REFNO" else "",
+                prefer_a_refno=(key == "REFNO"),
             )
             if identifier is None:
                 fields.pop(key, None)
@@ -6900,15 +7013,34 @@ def _extract_sampath_cash_deposit(lines, include_lines: bool) -> RepaymentResult
         date_only = _parse_datetime(date_value)
         if date_only:
             fields["Date & Time"] = date_only.replace("T", " ")
-    # 用 REFNO 中自带的 YYYYMMDDHHMMSS 时间戳交叉校验年份（如把 2026 误读为 2020）
+    # 用 REFNO 中自带的 YYYYMMDDHHMMSS 时间戳交叉校验年份（如把 2026 误读为 2020）与丢失的 PM
     refno_m = re.fullmatch(r"A\d{7}(20\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})-\d{2}", fields.get("REFNO", ""))
+    if refno_m and not fields.get("Date & Time") and time_value:
+        ry, rm, rd, rh, rmin, _rsec = refno_m.groups()
+        tm = re.match(r"^\s*([01]?\d|2[0-3]):([0-5]\d)", time_value)
+        if tm:
+            th, tmin = int(tm.group(1)), tm.group(2)
+            if tmin == rmin and (th == int(rh) or (int(rh) >= 12 and th == int(rh) - 12)):
+                fields["Date & Time"] = f"{ry}-{rm}-{rd} {rh}:{rmin}:00"
+                combined = f"{ry}-{rm}-{rd}T{rh}:{rmin}:00"
     if refno_m and fields.get("Date & Time"):
         ry, rm, rd, rh, rmin, rsec = refno_m.groups()
         cur_dt = fields["Date & Time"]
-        if cur_dt[5:10] == f"{rm}-{rd}" and cur_dt[:4] != ry:
-            fixed_time = f"{rh}:{rmin}:{rsec}" if cur_dt.endswith("00:00:00") else cur_dt[11:]
-            fields["Date & Time"] = f"{ry}-{rm}-{rd} {fixed_time}"
-            combined = f"{ry}-{rm}-{rd}T{fixed_time}"
+        if cur_dt[5:10] == f"{rm}-{rd}":
+            if cur_dt[:4] != ry:
+                fixed_time = f"{rh}:{rmin}:{rsec}" if cur_dt.endswith("00:00:00") else cur_dt[11:]
+                fields["Date & Time"] = f"{ry}-{rm}-{rd} {fixed_time}"
+                combined = f"{ry}-{rm}-{rd}T{fixed_time}"
+                cur_dt = fields["Date & Time"]
+            if (
+                time_value
+                and not re.search(r"(?i)(am|pm)\b", time_value)
+                and int(rh) >= 12
+                and cur_dt[11:16] == f"{int(rh) - 12:02d}:{rmin}"
+            ):
+                fixed_time = f"{rh}:{rmin}:{cur_dt[17:19]}"
+                fields["Date & Time"] = f"{cur_dt[:10]} {fixed_time}"
+                combined = f"{cur_dt[:10]}T{fixed_time}"
 
     status_value = fields.get("STATUS", "").upper()
     status = "success" if status_value in {"SUCCESS", "SUCCESSFUL"} else None
@@ -7505,8 +7637,13 @@ def _extract_receipt_details_transfer(lines, include_lines: bool) -> RepaymentRe
     if payee_bank:
         fields["Beneficiary Bank"] = payee_bank
 
-    row_fields = _build_label_fields(lines, ("Transaction ID", "Receiver Reference", "My Reference"), same_row=True)
+    row_fields = _build_label_fields(
+        lines,
+        ("Transaction ID", "Receiver Reference", "My Reference", "Date and Time", "Date & Time"),
+        same_row=True,
+    )
     fields.update(row_fields)
+    dt = _parse_datetime(fields.get("Date and Time") or fields.get("Date & Time") or "")
     ref = fields.get("Transaction ID")
     if ref:
         fields["Payment Reference"] = ref
@@ -7521,7 +7658,7 @@ def _extract_receipt_details_transfer(lines, include_lines: bool) -> RepaymentRe
     payee.account_prefix, payee.account_last4 = _derive_account_parts(payee.account)
     return _receipt_result(
         lines, fields, bank=bank or "commercial_bank", payer=payer, payee=payee,
-        amount=amount, fee=None, total=amount, dt=None,
+        amount=amount, fee=None, total=amount, dt=dt,
         reference=ref, remarks=fields.get("Remarks"), include_lines=include_lines,
     )
 
@@ -7638,7 +7775,10 @@ def _is_sinhala_centered_transfer_receipt(lines) -> bool:
     if any(k in blob for k in (
         "from account", "pay from", "cardless", "fund transfer", "wepay", "vishwa",
         "ipay", "beneficiary notified", "transaction details", "smartpay", "receipt details",
+        "transfer successful", "transaction reference", "receiver reference",
     )):
+        return False
+    if _is_to_only_receipt(lines):
         return False
     has_lkr = any(re.fullmatch(r"(?i)lkr\s*\d[\d,.\s]+", ln.text.strip()) for ln in lines)
     has_acct = any(re.fullmatch(r"\d{8,14}", ln.text.strip()) for ln in lines)
@@ -7998,6 +8138,60 @@ def _extract_amana_transfer_receipt(lines, include_lines: bool) -> RepaymentResu
     )
 
 
+def _is_rdb_receipt(lines) -> bool:
+    blob = " ".join(ln.text.lower() for ln in lines)
+    return (
+        ("rdb bank" in blob or "regional development bank" in blob)
+        and ("transaction receipt" in blob or "destination account" in blob)
+    )
+
+
+def _extract_rdb_receipt(lines, include_lines: bool) -> RepaymentResult:
+    labels = (
+        "Sender's Name", "Bank Name", "Bank Account Number",
+        "Transaction Amount", "Transaction Date/Time", "Transaction Type",
+        "Transaction ID", "Status", "Beneficiary Name",
+        "Destination Bank", "Destination Account No.", "Reference",
+        "Convenience Fee",
+    )
+    fields = _build_label_fields(lines, labels, same_row=True)
+    amount = _parse_money(fields.get("Transaction Amount", ""))
+    if amount is not None:
+        fields["Transaction Amount"] = f"LKR {amount:,.2f}"
+        fields.setdefault("Amount", fields["Transaction Amount"])
+    fee = _parse_money(fields.get("Convenience Fee", ""))
+    if fee is not None:
+        fields["Convenience Fee"] = f"LKR {fee:,.2f}"
+    total = (amount + fee) if (amount is not None and fee is not None) else amount
+    dt = _parse_datetime(fields.get("Transaction Date/Time", ""))
+    payee_name = fields.get("Beneficiary Name")
+    if payee_name and _looks_like_lak_artha_name(payee_name):
+        payee_name = "Lak Artha (Pvt) Ltd"
+        fields["Beneficiary Name"] = payee_name
+    if fields.get("Destination Account No."):
+        fields.setdefault("Beneficiary Account Number", fields["Destination Account No."])
+    if fields.get("Destination Bank"):
+        fields.setdefault("Beneficiary Bank", fields["Destination Bank"])
+    payer = PartyOut(
+        name=fields.get("Sender's Name"),
+        account=fields.get("Bank Account Number"),
+        bank=fields.get("Bank Name") or "RDB Bank",
+    )
+    payer.account_prefix, payer.account_last4 = _derive_account_parts(payer.account)
+    payee = PartyOut(
+        name=payee_name,
+        account=fields.get("Destination Account No."),
+        bank=fields.get("Destination Bank"),
+    )
+    payee.account_prefix, payee.account_last4 = _derive_account_parts(payee.account)
+    return _receipt_result(
+        lines, fields, bank="rdb", payer=payer, payee=payee,
+        amount=amount, fee=fee, total=total, dt=dt,
+        reference=fields.get("Transaction ID"), remarks=fields.get("Reference"),
+        include_lines=include_lines,
+    )
+
+
 def _is_bank_sms_alert(lines) -> bool:
     blob = " ".join(ln.text.lower() for ln in lines)
     return "transfer of lkr" in blob and "ref" in blob and ("lankapay" in blob or "a/c" in blob)
@@ -8052,6 +8246,8 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
         return _extract_nsb_pay_receipt(lines, include_lines)
     if _is_amana_transfer_receipt(lines):
         return _extract_amana_transfer_receipt(lines, include_lines)
+    if _is_rdb_receipt(lines):
+        return _extract_rdb_receipt(lines, include_lines)
     if _is_bank_sms_alert(lines):
         return _extract_bank_sms_alert(lines, include_lines)
     if _is_centered_fund_transfer_receipt(lines):
@@ -8148,7 +8344,18 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
             )
         lines = [ln for ln in lines if usable_near_horizontal_line(ln)]
     else:
-        lines = [ln for ln in lines if not _is_rotated_box(ln.box)]
+        def usable_upright_line(line):
+            box = line.box
+            if not _is_rotated_box(box):
+                return True
+            width = max(point[0] for point in box) - min(point[0] for point in box)
+            return (
+                abs(box[0][1] - box[1][1]) <= max(25.0, width * 0.07)
+                and abs(box[2][1] - box[3][1]) <= max(25.0, width * 0.07)
+                and abs(box[0][0] - box[3][0]) <= 25
+                and abs(box[1][0] - box[2][0]) <= 25
+            )
+        lines = [ln for ln in lines if usable_upright_line(ln)]
 
     full_text = " ".join(ln.text for ln in lines)
 
@@ -8350,6 +8557,9 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
         payee.account_prefix, payee.account_last4 = _derive_account_parts(payee.account)
         if amount is None and fields.get("Transfer Amount"):
             amount = _parse_money(fields["Transfer Amount"])
+        if fields.get("Transfer Description") and not _looks_like_label_text(fields["Transfer Description"]):
+            references.remarks = references.remarks or fields["Transfer Description"]
+            fields.setdefault("Remarks", fields["Transfer Description"])
         if not success and (
             payee.account or payee.name or fields.get("Reference Number") or fields.get("Status")
         ):

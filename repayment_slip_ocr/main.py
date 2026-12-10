@@ -1704,7 +1704,10 @@ def _is_unsupported_paper_deposit_form(lines: List[OcrLine]) -> bool:
         return True
     # The title may be cut off. Require the distinctive counter-form heading
     # and two independent form features rather than a generic deposit label.
-    has_deposit_by = any("depositbyaccountholder" in text for text in normalized)
+    has_deposit_by = any(
+        "depositbyaccountholder" in text or "depositbyaccounthclder" in text
+        for text in normalized
+    )
     has_funds_purpose = any("purposeandsourceoffunds" in text for text in normalized)
     return has_deposit_by and sum((form_features[0], form_features[2], form_features[3], has_funds_purpose)) >= 2
 
@@ -1720,7 +1723,13 @@ def _sideways_cdm_rotation(lines: List[OcrLine], image_width: int) -> Optional[i
         x = _line_center_x(line.box)
         if label in {"date", "time", "trace", "terminalid"}:
             header_positions.append(x)
-        elif "cardlessdeposit" in label or "depositamount" in label:
+        elif (
+            "cardlessdeposit" in label
+            or "carolessdeposit" in label
+            or "depositamount" in label
+            or "ositamount" in label
+            or "transactionstatus" in label
+        ):
             body_positions.append(x)
     if len(header_positions) < 2 or not body_positions:
         return None
@@ -1862,7 +1871,7 @@ def _recognize_impl(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
         if _is_unsupported_paper_deposit_form(lines):
             return {"success": False}
         if not orientation_checked:
-            rotation = _sideways_cdm_rotation(recognized, img.shape[1])
+            rotation = _sideways_cdm_rotation(lines, img.shape[1])
             if rotation is None:
                 rotation = _sideways_sampath_rotation(lines, img.shape[1])
             if rotation is None:

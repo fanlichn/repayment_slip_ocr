@@ -214,3 +214,76 @@ def test_cli_omits_warnings(monkeypatch, tmp_path, capsys):
     response = json.loads(capsys.readouterr().out)
     assert response["amount"] == 1200
     assert "warnings" not in response
+
+
+def test_sampath_for_cash_deposit_paper_form_is_unsupported():
+    def line(text):
+        return OcrLine(text=text, confidence=0.95, box=[[0, 0], [100, 0], [100, 10], [0, 10]])
+
+    lines = [
+        line(text)
+        for text in (
+            "Sampath",
+            "FOR CASH DEPOSIT",
+            "Name of Account Holder",
+            "x 5000",
+            "x 2000",
+            "Name & Address of Depositor",
+            "Purpose and Source of Funds",
+            "Depositor's Signature",
+        )
+    ]
+    assert main._is_unsupported_paper_deposit_form(lines)
+
+
+def test_combank_total_deposit_cdm_skips_cardless_extra_crops():
+    result = RepaymentResult(
+        success=True,
+        doc_type="cash_deposit_slip",
+        bank="commercial_bank",
+        fields={"CDM ID": "00013001", "TRANSACTION NO": "202612101456544", "TOTAL DEPOSIT": "500.00"},
+    )
+    assert not main._is_cdm_result(result)
+
+
+def test_sampath_missing_refno_triggers_direct_window_recovery(monkeypatch):
+    def line(text, x0, y0, x1, y1, conf=0.98):
+        return OcrLine(text=text, confidence=conf, box=[[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+
+    primary = [
+        line("Sampath Bank PLC", 650, 550, 1400, 660),
+        line("DATE", 80, 735, 320, 835),
+        line("10-12-2026", 450, 810, 940, 910),
+        line("TIME", 80, 848, 320, 948),
+        line("4:54 PM", 600, 927, 950, 1021),
+        line("ATM ID", 1120, 880, 1425, 973),
+        line("A0019781", 1630, 813, 2037, 953),
+        line("CARDLESS CASH DEPOSIT", 974, 1130, 1990, 1230),
+        line("ACCOUNT NUMBER", 80, 1396, 805, 1480),
+        line("000911004008", 976, 1426, 1535, 1521),
+        line("TOTAL", 51, 2489, 336, 2635),
+        line("LKR 6,700.00", 567, 2411, 1151, 2539),
+        line("STATUS", 49, 2582, 394, 2735),
+        line("SUCCESS", 576, 2514, 920, 2633),
+        line("REFNO", 42, 2688, 346, 2835),
+    ]
+
+    class Engine:
+        def recognize(self, image):
+            return primary
+
+    image = np.zeros((3200, 2400, 3), dtype=np.uint8)
+    monkeypatch.setattr(main, "_engine", Engine())
+    monkeypatch.setattr(main, "load_image", lambda data: image)
+    monkeypatch.setattr(main, "build_variants", lambda *args, **kwargs: [{"name": "color_raw", "img": image}])
+    calls = []
+
+    def recover(engine, img, windows, **kwargs):
+        calls.append(windows)
+        return [line("A001978120261210165451-03", 540, 2640, 1850, 2740, 0.96)]
+
+    monkeypatch.setattr(main, "_run_cdm_direct_line_windows", recover)
+    result = main._recognize_impl(b"image")
+    assert calls
+    assert result["REFNO"] == "A001978120261210165451-03"
+

@@ -150,6 +150,8 @@ def _is_cdm_result(result) -> bool:
     # section from the CDM layout targeted by the extra crop passes below.
     if str(fields.get("TRANSACTION", "")).upper() == "CASH DEPOSIT CARDLESS":
         return False
+    if fields.get("TOTAL DEPOSIT") or (fields.get("CDM ID") and fields.get("TRANSACTION NO")):
+        return False
     if getattr(result, "bank", None) in {"sampath_bank", "seylan_bank"}:
         return False
     return (
@@ -1693,14 +1695,42 @@ def _cdm_conflicting_account_row(lines: List[OcrLine]):
 def _is_unsupported_paper_deposit_form(lines: List[OcrLine]) -> bool:
     """Identify counter deposit forms, not ATM or electronic deposit receipts."""
     normalized = [re.sub(r"[^a-z0-9]", "", line.text.lower()) for line in lines]
-    has_title = any("depositslip" in text or "cashcreditslip" in text for text in normalized)
+    has_title = any(
+        "depositslip" in text
+        or "cashcreditslip" in text
+        or "forcashdeposit" in text
+        for text in normalized
+    )
+    has_denom_grid = (
+        sum(
+            bool(
+                re.fullmatch(
+                    r"(?:10|20|50|100|200|500|1000|2000|5000)x|x(?:10|20|50|100|200|500|1000|2000|5000)",
+                    text,
+                )
+            )
+            for text in normalized
+        )
+        >= 2
+    )
+    has_depositor = any(
+        "nameandaddressofthedepositor" in text
+        or "nameaddressofdepositor" in text
+        or "addressofdepositor" in text
+        for text in normalized
+    )
+    has_funds_purpose = any("purposeandsourceoffunds" in text for text in normalized)
+    has_signature = any("depositorssignature" in text for text in normalized)
     form_features = (
         any("nameofaccountholder" in text for text in normalized),
         any("chequeno" in text or "checkno" in text for text in normalized),
-        sum(bool(re.fullmatch(r"(?:20|50|100|200|500|1000|2000|5000)x", text)) for text in normalized) >= 2,
-        any("nameandaddressofthedepositor" in text for text in normalized),
+        has_denom_grid,
+        has_depositor,
+        has_funds_purpose,
     )
     if has_title and sum(form_features) >= 2:
+        return True
+    if has_denom_grid and has_funds_purpose and (has_depositor or has_signature):
         return True
     # The title may be cut off. Require the distinctive counter-form heading
     # and two independent form features rather than a generic deposit label.
@@ -1708,8 +1738,7 @@ def _is_unsupported_paper_deposit_form(lines: List[OcrLine]) -> bool:
         "depositbyaccountholder" in text or "depositbyaccounthclder" in text
         for text in normalized
     )
-    has_funds_purpose = any("purposeandsourceoffunds" in text for text in normalized)
-    return has_deposit_by and sum((form_features[0], form_features[2], form_features[3], has_funds_purpose)) >= 2
+    return has_deposit_by and sum((form_features[0], has_denom_grid, has_depositor, has_funds_purpose)) >= 2
 
 
 def _sideways_cdm_rotation(lines: List[OcrLine], image_width: int) -> Optional[int]:
@@ -1823,6 +1852,31 @@ def _verify_cdm_account_conflict(engine, variants, conflict):
     return votes[0] if votes[0] == votes[1] else None
 
 
+def _sampath_refno_windows(lines: List[OcrLine], image_width: int, image_height: int) -> List[tuple]:
+    """Crop candidate bands right of the REFNO anchor when full-image OCR misses the reference."""
+    anchors = [line for line in lines if _norm_main_label(line.text) in {"refno", "refn0"}]
+    if not anchors:
+        return []
+    anchor = max(anchors, key=lambda line: line.confidence)
+    right = max(p[0] for p in anchor.box)
+    top = min(p[1] for p in anchor.box)
+    bottom = max(p[1] for p in anchor.box)
+    center_y = (top + bottom) / 2.0
+    line_h = max(24.0, min(bottom - top, abs(anchor.box[3][1] - anchor.box[0][1]) or (bottom - top)))
+    status_lines = [line for line in lines if _norm_main_label(line.text) == "status"]
+    if status_lines:
+        status = max(status_lines, key=lambda line: line.confidence)
+        right = max(right, max(p[0] for p in status.box))
+    left = max(0.0, right + 10.0)
+    max_x = min(float(image_width), image_width * 0.94)
+    if left >= max_x - 40:
+        return []
+    return [
+        (left, max(0.0, top - 1.1 * line_h), max_x, min(float(image_height), center_y + 0.1 * line_h)),
+        (left, max(0.0, top - 0.35 * line_h), max_x, min(float(image_height), bottom + 0.35 * line_h)),
+    ]
+
+
 def _combank_cardless_status_windows(lines: List[OcrLine], image_width: int, image_height: int) -> List[tuple]:
     """Bound the status row between the printed total and the receipt footer."""
     totals = [line for line in lines if re.match(r"(?i)^\s*total\b|^\s*total(?=\d)", line.text)]
@@ -1905,6 +1959,22 @@ def _recognize_impl(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
                     candidate = _extract_timed(probe, include_lines=include_lines, pass_name="combank_cardless_status")
                     if (candidate.fields or {}).get("TRANSACTION STATUS"):
                         unique, result = probe, candidate
+    if result.bank == "sampath_bank" and not (result.fields or {}).get("REFNO"):
+        source = _variant_img(variants, "color_raw")
+        if source is not None:
+            height, width = source.shape[:2]
+            windows = _sampath_refno_windows(unique, width, height)
+            if windows:
+                extras = []
+                for window in windows:
+                    with stage("ocr_sampath_refno"):
+                        extras.extend(_run_cdm_direct_line_windows(_engine, source, [window]))
+                    if extras:
+                        probe = dedup_lines(unique + extras)
+                        candidate = _extract_timed(probe, include_lines=include_lines, pass_name="sampath_refno")
+                        if (candidate.fields or {}).get("REFNO"):
+                            unique, result = probe, candidate
+                            break
     if _is_frimi_transaction_summary(unique) and not (result.fields or {}).get("From account"):
         anchors = [line for line in unique if _norm_main_label(line.text) == "fromaccount"]
         windows = []

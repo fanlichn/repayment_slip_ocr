@@ -6075,3 +6075,295 @@ def test_seylan_ref_prefers_higher_confidence_and_name_ignores_denominations():
     assert r.fields["NAME"] == "LAK ARTHA SERVI"
 
 
+def test_ndb_receipt_recovers_amount_when_watermark_clips_currency_prefix():
+    lines = [
+        _lr("NDB bank", 8, 519, 237, 573, 1.00),
+        _lr("National Development Bank PLC", 12, 606, 438, 642, 1.00),
+        _lr("Amount", 519, 814, 652, 853, 1.00),
+        _lr("KR 3,000.00", 392, 875, 776, 948, 1.00),
+        _lr("414377", 410, 860, 750, 930, 0.90),
+        _lr("Pay To", 40, 1036, 153, 1075, 1.00),
+        _lr("Lak Artha", 998, 1033, 1139, 1072, 1.00),
+        _lr("1001096962", 969, 1089, 1140, 1131, 1.00),
+        _lr("Bank Name", 40, 1183, 217, 1228, 1.00),
+        _lr("Commercial Bank", 891, 1186, 1139, 1222, 1.00),
+        _lr("Pay From", 43, 1286, 190, 1317, 1.00),
+        _lr("**** **** 6841", 959, 1266, 1138, 1321, 0.87),
+        _lr("A ELWIN", 1009, 1330, 1140, 1379, 0.96),
+        _lr("Date & Time", 37, 1525, 228, 1570, 1.00),
+        _lr("2026-12-11 07:26:01", 862, 1522, 1137, 1564, 1.00),
+        _lr("Receipt ID", 43, 1625, 199, 1664, 1.00),
+        _lr("414377", 1032, 1616, 1140, 1665, 1.00),
+        _lr("Transaction Status", 43, 1820, 326, 1856, 1.00),
+        _lr("Success", 1009, 1813, 1140, 1859, 1.00),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "ndb"
+    assert r.amount == 3000.0
+    assert r.fields["Amount"] == "3,000.00"
+
+
+def test_seylan_cdm_atm_and_ref_do_not_steal_adjacent_row():
+    lines_1 = [
+        _lr("SEYLAN", 428, 342, 699, 440, 1.00),
+        _lr("CASH DEPOSIT", 423, 571, 631, 616, 1.00),
+        _lr("DATE/TIME", 164, 648, 336, 701, 0.99),
+        _lr("11.12.2026", 412, 666, 583, 709, 0.99),
+        _lr("11:55", 624, 675, 715, 707, 0.99),
+        _lr("SEQ#", 164, 683, 248, 727, 1.00),
+        _lr("163643", 410, 699, 519, 741, 1.00),
+        _lr("ATM", 170, 722, 232, 755, 0.99),
+        _lr("CRMNLP1B", 410, 733, 552, 774, 0.99),
+        _lr("REF#", 162, 750, 250, 796, 1.00),
+        _lr("R0000001959188", 392, 764, 636, 809, 0.96),
+        _lr("ACCOUNT DETAILS", 410, 831, 671, 871, 1.00),
+        _lr("ACC NO", 165, 919, 285, 967, 1.00),
+        _lr("**********08001", 397, 935, 651, 964, 1.00),
+        _lr("NAME", 168, 962, 247, 995, 1.00),
+        _lr("LAK ARTHA SERVI", 412, 967, 668, 998, 0.95),
+        _lr("TOTAL DEPOSIT:", 167, 1197, 426, 1238, 1.00),
+        _lr("10,000.00", 536, 1195, 695, 1233, 0.97),
+        _lr("TRANSACTION SUCCESSFUL", 346, 1293, 730, 1338, 1.00),
+        _lr("SEYLAN BANK", 452, 1464, 649, 1507, 1.00),
+    ]
+    r1 = extract(lines_1)
+    assert r1.bank == "seylan_bank"
+    assert r1.fields["ATM"] == "CRMNLP1B"
+    assert r1.fields["REF#"] == "R0000001959188"
+    assert r1.fields["Transaction Reference"] == "R0000001959188"
+
+    lines_2 = [
+        _lr("SEYLAN", 715, 910, 1166, 1066, 1.00),
+        _lr("CASH DEPOSIT", 701, 1256, 1041, 1327, 1.00),
+        _lr("DATE/TIME", 288, 1399, 556, 1470, 1.00),
+        _lr("11.12.2026", 681, 1413, 953, 1460, 0.99),
+        _lr("09:43", 1018, 1402, 1184, 1484, 1.00),
+        _lr("SEQ#", 288, 1456, 418, 1517, 1.00),
+        _lr("153705", 672, 1451, 854, 1522, 1.00),
+        _lr("ATM", 288, 1512, 393, 1564, 1.00),
+        _lr("CRMMOR1B", 664, 1503, 908, 1574, 0.98),
+        _lr("REF#", 280, 1560, 414, 1621, 1.00),
+        _lr("RO000008085879", 639, 1560, 1041, 1625, 0.97),
+        _lr("ACCOUNT DETAILS", 669, 1668, 1091, 1725, 1.00),
+        _lr("ACC NO", 272, 1816, 455, 1876, 1.00),
+        _lr("**********08001", 639, 1824, 1057, 1881, 1.00),
+        _lr("NAME", 262, 1857, 399, 1934, 1.00),
+        _lr("LAK ARTHA SERVI", 647, 1867, 1087, 1937, 1.00),
+        _lr("TOTAL DEPOSIT:", 234, 2409, 665, 2475, 0.99),
+        _lr("16,300.00", 848, 2418, 1116, 2479, 0.94),
+        _lr("TRANSACTION SUCCESSFUL", 522, 2582, 1162, 2652, 1.00),
+        _lr("SEYLAN BANK", 685, 2886, 1015, 2947, 1.00),
+    ]
+    r2 = extract(lines_2)
+    assert r2.bank == "seylan_bank"
+    assert r2.fields["ATM"] == "CRMMOR1B"
+    assert r2.fields["REF#"] == "RO000008085879"
+    assert r2.fields["Transaction Reference"] == "RO000008085879"
+
+
+def test_peoples_bank_email_mixed_single_and_wrapped_left_labels():
+    lines = [
+        _lr("PEOPLE'S BANK", 257, 520, 537, 556, 0.99),
+        _lr("The following Interbank Transfer is successful:", 66, 906, 594, 942, 0.99),
+        _lr("Instruction Date : 2026-12-11 15:03", 78, 1050, 467, 1078, 0.99),
+        _lr("Transfer Date", 75, 1086, 231, 1117, 1.00),
+        _lr("2026-12-1115:03", 268, 1086, 467, 1117, 0.99),
+        _lr("Reference No.", 69, 1136, 234, 1175, 1.00),
+        _lr("2612112515531692", 257, 1150, 479, 1184, 1.00),
+        _lr("From Account", 75, 1192, 234, 1225, 1.00),
+        _lr("No", 75, 1222, 110, 1247, 1.00),
+        _lr(": 1**181", 256, 1202, 353, 1237, 0.96),
+        _lr("To Account No.", 78, 1264, 245, 1292, 0.98),
+        _lr(": 0**008", 260, 1264, 352, 1292, 1.00),
+        _lr("Transfer", 75, 1300, 167, 1328, 1.00),
+        _lr("Amount", 75, 1328, 167, 1359, 1.00),
+        _lr(": LKR 7100.00", 262, 1317, 415, 1345, 0.99),
+        _lr("Charges", 71, 1363, 169, 1407, 1.00),
+        _lr(": LKR 25.00", 262, 1367, 387, 1397, 0.99),
+        _lr("Total Debit", 75, 1406, 199, 1436, 1.00),
+        _lr("Amount", 75, 1436, 167, 1464, 1.00),
+        _lr(": LKR 7125.00", 262, 1422, 415, 1450, 0.98),
+        _lr("Exchange Rate", 75, 1475, 242, 1506, 1.00),
+        _lr(": 1.0000000", 257, 1475, 395, 1503, 0.96),
+        _lr("Beneficiary", 72, 1508, 200, 1545, 1.00),
+        _lr("Name", 71, 1538, 145, 1576, 1.00),
+        _lr(": LAK ARTHA", 262, 1525, 407, 1559, 1.00),
+        _lr("Payment Mode", 72, 1595, 245, 1625, 1.00),
+        _lr(": LANKAPAY -", 265, 1581, 410, 1611, 0.99),
+        _lr("ONLINE", 260, 1609, 352, 1639, 1.00),
+        _lr("Beneficiary", 72, 1644, 203, 1681, 1.00),
+        _lr("Bank Name", 75, 1678, 205, 1706, 0.98),
+        _lr("Sampath Bank PLC", 265, 1664, 485, 1692, 1.00),
+        _lr("Beneficiary", 72, 1711, 203, 1748, 1.00),
+        _lr("Branch Name", 71, 1738, 229, 1779, 0.98),
+        _lr(": Nawam Mawatha", 265, 1731, 467, 1759, 0.96),
+        _lr("Remark", 71, 1780, 165, 1818, 1.00),
+        _lr(": 851314709v", 262, 1781, 410, 1814, 1.00),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "peoples_bank"
+    assert r.amount == 7100.0
+    assert r.fee == 25.0
+    assert r.total_debit == 7125.0
+    assert r.fields["From Account No."] == "1**181"
+    assert r.fields["To Account No."] == "0**008"
+    assert r.fields["Transfer Amount"] == "LKR 7100.00"
+    assert r.fields["Beneficiary Name"] == "LAK ARTHA"
+    assert r.fields["Payment Mode"] == "LANKAPAY - ONLINE"
+    assert r.fields["Beneficiary Bank Name"] == "Sampath Bank PLC"
+    assert r.fields["Beneficiary Branch Name"] == "Nawam Mawatha"
+    assert r.fields["Date & Time"] == "2026-12-11 15:03:00"
+    assert r.fields["Remarks"] == "851314709v"
+
+
+def test_receipt_details_transfer_with_occluded_fund_prefix():
+    lines = [
+        _lr("d Transfer Successful!", 202, 592, 1160, 658, 0.99),
+        _lr("Receipt Details", 438, 695, 764, 750, 1.00),
+        _lr("Amount", 511, 939, 692, 989, 1.00),
+        _lr("500.00 LKR", 317, 1011, 883, 1089, 0.99),
+        _lr("Paid From", 74, 1364, 301, 1420, 1.00),
+        _lr("P G", 1044, 1372, 1128, 1417, 0.88),
+        _lr("C A SAMARASINGHE", 663, 1447, 1122, 1498, 1.00),
+        _lr("0091 **** 7733", 788, 1525, 1125, 1581, 1.00),
+        _lr("Beneficiary", 72, 1683, 326, 1745, 1.00),
+        _lr("Iak artha service pvt Itd.", 606, 1692, 1111, 1739, 0.97),
+        _lr("1001096962", 848, 1770, 1125, 1817, 1.00),
+        _lr("Commercial Bank of Ceylon PLC", 430, 1853, 1119, 1900, 0.99),
+        _lr("Transaction ID", 78, 2089, 395, 2136, 1.00),
+        _lr("FT9422826", 865, 2083, 1123, 2140, 1.00),
+        _lr("Receiver Reference", 75, 2170, 499, 2220, 1.00),
+        _lr("asanka", 952, 2170, 1116, 2220, 1.00),
+        _lr("My Reference", 78, 2253, 378, 2300, 1.00),
+        _lr("lakcask", 940, 2250, 1116, 2300, 0.99),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "commercial_bank"
+    assert r.amount == 500.0
+    assert r.fields["Amount"] == "LKR 500.00"
+    assert r.fields["Paid From"] == "P G C A SAMARASINGHE"
+    assert r.fields["Payer Account No"] == "0091 **** 7733"
+    assert r.fields["Beneficiary Name"] == "Lak Artha (Pvt) Ltd"
+    assert r.fields["Beneficiary Account Number"] == "1001096962"
+    assert r.fields["Transaction Reference"] == "FT9422826"
+    assert r.fields["Remarks"] == "asanka"
+
+
+def test_sampath_cdm_recovers_thumb_occluded_customer_name_and_transaction():
+    lines = [
+        _lr("Sampath Bank PLC", 828, 1074, 1286, 1169, 0.99),
+        _lr("DATE : 11-12-2026", 548, 1291, 1016, 1414, 1.00),
+        _lr("TIME", 580, 1420, 684, 1470, 1.00),
+        _lr("8:01 AM", 807, 1372, 1015, 1455, 0.98),
+        _lr("ATM ID :", 1107, 1275, 1348, 1358, 0.93),
+        _lr("A0017681", 1416, 1259, 1656, 1337, 1.00),
+        _lr("TRX ID :", 1107, 1351, 1352, 1434, 1.00),
+        _lr("741792", 1480, 1340, 1663, 1403, 1.00),
+        _lr("SACTION", 699, 1527, 886, 1606, 0.99),
+        _lr("CARDLESS CASH DEPOSIT", 1041, 1486, 1644, 1576, 0.97),
+        _lr("STOMER NAME : LAK ARTHA SERVICES (P", 683, 1629, 1648, 1744, 0.99),
+        _lr("ACCOUNT NUMBER : 000911004008", 633, 1721, 1389, 1807, 0.97),
+        _lr("TOTAL", 586, 2489, 736, 2568, 1.00),
+        _lr("LKR 10,600.00", 808, 2507, 1205, 2575, 0.94),
+        _lr("STATUS :", 582, 2561, 814, 2639, 0.99),
+        _lr("SUCCESS", 837, 2574, 1043, 2643, 1.00),
+        _lr("REFNO", 582, 2632, 739, 2702, 1.00),
+        _lr("A001768120261211080140-03", 838, 2641, 1547, 2722, 0.99),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "sampath_bank"
+    assert r.fields["TRANSACTION"] == "CARDLESS CASH DEPOSIT"
+    assert r.fields["CUSTOMER NAME"] == "LAK ARTHA SERVICES (P"
+    assert r.fields["ACCOUNT NUMBER"] == "000911004008"
+    assert r.amount == 10600.0
+
+
+def test_rotated_commercial_counter_deposit_form_detected_as_unsupported():
+    from repayment_slip_ocr.main import _is_unsupported_paper_deposit_form
+
+    lines = [
+        _lr("5000X", 827, 1661, 880, 1797, 0.97),
+        _lr("2000X", 772, 1674, 826, 1815, 0.96),
+        _lr("1000X", 729, 1692, 776, 1825, 0.98),
+        _lr("500X", 678, 1729, 726, 1843, 0.96),
+        _lr("100X", 625, 1746, 672, 1860, 0.98),
+        _lr("50X", 573, 1779, 620, 1878, 0.96),
+        _lr("20X", 519, 1796, 565, 1893, 0.96),
+        _lr("EPOSITOR", 692, 723, 728, 840, 0.99),
+        _lr("SECTION4", 894, 1499, 936, 1605, 0.99),
+        _lr("Teller", 273, 1577, 319, 1685, 0.99),
+        _lr("Officer", 152, 1610, 195, 1717, 0.99),
+        _lr("3,000.00", 245, 1200, 285, 1420, 0.95),
+    ]
+    assert _is_unsupported_paper_deposit_form(lines) is True
+
+
+def test_combank_cdm_noisy_row_cents_trace_time_terminal_and_deposit_amount():
+    """真实 KEYZER CDM：同时存在 500.05/20000/170000 噪点、TRACE 低置信变体 1939、
+    TIME 点号 11.28 与机号 Z 误读时，各字段与总额均应准确还原。"""
+    lines = [
+        _lr("COMMERCIAL BANK OF CEYLON PLC", 496, 932, 1462, 1024, 0.91),
+        _lr("KEYZER S-CRM2 BR", 722, 1060, 1267, 1140, 0.88),
+        _lr("DATE", 385, 1256, 528, 1316, 0.998),
+        _lr("12/12/26", 385, 1312, 667, 1388, 0.997),
+        _lr("TIME", 790, 1248, 937, 1324, 0.954),
+        _lr("11.28", 798, 1324, 969, 1384, 0.876),
+        _lr("TERMINAL ID", 1167, 1248, 1537, 1316, 0.874),
+        _lr("RKEYZERZHT", 1159, 1316, 1505, 1384, 0.972),
+        _lr("TRACE", 381, 1444, 564, 1516, 0.998),
+        _lr("1839", 798, 1444, 941, 1520, 0.995),
+        _lr("1939", 798, 1444, 941, 1516, 0.536),
+        _lr("TRANSACTION", 393, 1644, 770, 1712, 0.995),
+        _lr("CARDLESS DEPOSIT", 929, 1623, 1454, 1709, 0.918),
+        _lr("ACCOUNT NUMBER", 385, 1772, 882, 1844, 0.980),
+        _lr("1001096962", 925, 1759, 1275, 1837, 0.996),
+        _lr("CUSTOMER NAME LAK ARTHA SERVICES", 381, 1892, 1541, 1972, 0.940),
+        _lr("NARRATION:A", 369, 2096, 767, 2172, 0.945),
+        _lr("MOBILE NO.", 369, 2227, 707, 2309, 0.920),
+        _lr("NOTES", 373, 2568, 564, 2640, 0.997),
+        _lr("VALUE", 687, 2564, 878, 2636, 0.996),
+        _lr("AMOUNT", 1449, 2552, 1676, 2636, 0.968),
+        _lr("2", 548, 2704, 600, 2776, 0.998),
+        _lr("LKR", 691, 2704, 806, 2768, 0.993),
+        _lr("100.00", 904, 2695, 1117, 2777, 0.992),
+        _lr("20000", 1453, 2692, 1684, 2776, 0.975),
+        _lr("1", 556, 2780, 592, 2832, 0.957),
+        _lr("LKR", 691, 2772, 806, 2836, 0.997),
+        _lr("500.00", 895, 2763, 1117, 2841, 0.984),
+        _lr("500.05", 1457, 2764, 1676, 2836, 0.821),
+        _lr("6", 552, 2844, 600, 2904, 0.968),
+        _lr("LKR 1.000.00", 683, 2832, 1120, 2912, 0.957),
+        _lr("6000.00", 1390, 2836, 1680, 2908, 0.904),
+        _lr("1", 548, 2920, 596, 2976, 0.930),
+        _lr("LKR5.000.00", 691, 2908, 1120, 2976, 0.973),
+        _lr("5000.00", 1381, 2895, 1688, 2989, 0.899),
+        _lr("500000", 1381, 2895, 1692, 2989, 0.896),
+        _lr("DEPOSIT AMOUNT", 377, 3036, 878, 3108, 0.964),
+        _lr("LKR", 1030, 3026, 1157, 3118, 0.995),
+        _lr("170000", 1366, 3040, 1688, 3112, 0.923),
+        _lr("11700.00", 1366, 3040, 1688, 3112, 0.854),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "commercial_bank"
+    assert r.amount == 11700.0
+    assert r.total_debit == 11700.0
+    assert r.terminal_id == "RKEYZER2HT"
+    assert r.trace_no == "1839"
+    assert r.datetime == "2026-12-12T11:28:00"
+    assert r.fields["TERMINAL ID"] == "RKEYZER2HT"
+    assert r.fields["TIME"] == "11:28"
+    assert r.fields["TRACE"] == "1839"
+    assert r.fields["Date & Time"] == "2026-12-12 11:28:00"
+    assert r.fields["Transaction Date/Time"] == "2026-12-12 11:28:00"
+    assert r.fields["AMOUNT"] == "200.00 | 500.00 | 6,000.00 | 5,000.00"
+    assert r.fields["DEPOSIT AMOUNT"] == "LKR 11,700.00"
+    assert r.fields["ACCOUNT NUMBER"] == "1001096962"
+    assert r.warnings == []
+
+
+

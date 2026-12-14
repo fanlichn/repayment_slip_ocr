@@ -807,7 +807,7 @@ def _money_near_label_right(lines, label_line, max_dy: float = 260.0) -> Optiona
             if skip_denoms and val in {20, 50, 100, 200, 500, 1000, 2000} and dy > 60:
                 continue
             score = (dy, dx, -val)
-        cands.append((score, val, val in _COMMON_DENOMS))
+        cands.append((score, val, val in _COMMON_DENOMS, bool(re.search(r"[.,]\s*\d{2}\b", other.text))))
     if not cands:
         return None
     # 有面额表时：DEPOSIT AMOUNT 取「大于最大面额」的最大非面额额（如 11,400），
@@ -818,7 +818,9 @@ def _money_near_label_right(lines, label_line, max_dy: float = 260.0) -> Optiona
         max_denom = max(denom_vals) if denom_vals else 0.0
         big_non = [c for c in non_denom if c[1] > max_denom + 0.01]
         if big_non:
-            return max(big_non, key=lambda c: c[1])[1]
+            dec_big = [c for c in big_non if c[3]]
+            pool = dec_big if dec_big else big_non
+            return max(pool, key=lambda c: c[1])[1]
         if non_denom and not denom_vals:
             # 仅有行小计（400、1000）时不要把最近的当总额
             max_non = max(c[1] for c in non_denom)
@@ -1840,12 +1842,15 @@ def _parse_denomination(s: str, *, allow_denom_shrink: bool = True) -> Optional[
     if not groups:
         return None
     if len(groups) >= 2 and groups[-1] == "00":
-        integer = "".join(groups[:-1])
+        val = float(int("".join(groups[:-1])))
+    elif not allow_denom_shrink and len(groups) >= 2 and len(groups[-1]) == 2:
+        # AMOUNT 列可能出现非 .00 的小数误读（如 500.05），勿把分位并入整数变成 50005。
+        val = float(f"{''.join(groups[:-1])}.{groups[-1]}")
     else:
         integer = "".join(groups)
-    if not integer:
-        return None
-    val = float(int(integer))
+        if not integer:
+            return None
+        val = float(int(integer))
     # OCR 可能丢了小数点导致面额放大 10/100/1000 倍（如 "5.00000" / "50000" → 5000 / 500），
     # 纯整数或末组 5 位（丢 ".00" 的点）优先按 100 缩小；末组 4 位（如 "1.0000"）优先按 10 缩小。
     # 注意：仅用于 VALUE 面额列，AMOUNT 列（如 2×5,000=10,000.00）不得做面额缩小。
@@ -2042,6 +2047,13 @@ def _breakdown_from_columns(lines, total_amount: Optional[float]) -> List[Denomi
             # 无小数点纯整数（如 300000 实为 3,000.00）被放大 100 倍且与 qty×denom 吻合时还原
             if not nearest_has_dec and abs(nearest_amount / 100.0 - denom * qty) <= 0.01:
                 amount = nearest_amount / 100.0
+            elif (
+                abs(nearest_amount - round(nearest_amount)) > 0.001
+                and abs(nearest_amount - denom * qty) < 1.0
+                and abs(int(nearest_amount) - denom * qty) <= 0.01
+            ):
+                # 纸币面额行金额不可能有非零分位（如 500.00 被阴影读成 500.05），还原为整数元
+                amount = float(int(nearest_amount))
             else:
                 amount = nearest_amount
         breakdown.append(DenominationOut(denomination=denom, quantity=qty, amount=amount))
@@ -2392,8 +2404,8 @@ def _looks_like_lak_artha_name(name: str) -> bool:
     compact = re.sub(r"[^a-z]", "", low)
     if "lakartha" in compact or "lak artha" in low or "lak-artha" in low:
         return True
-    # 首字母 L↔K 混淆
-    if re.match(r"^[kl]akartha", compact):
+    # 首字母 L↔K/I 混淆
+    if re.match(r"^[ikl]akartha", compact):
         return True
     if compact in {"lakatha", "lakarth", "kakarth", "lakarthaservices", "kakarthapvt"}:
         return True
@@ -3913,10 +3925,11 @@ def _normalize_cdm_terminal_id(value: str) -> Optional[str]:
     if not compact:
         return None
     # Commercial CDM ID 通常是字母站点码 + 数字机号 + HT。
-    # OCR 常把机号 1 读成 T/I/L：ORMADAWTHT -> ORMADAW1HT。
-    m = re.fullmatch(r"([A-Z]{5,12})([TIL])HT", compact)
+    # OCR 常把机号 1 读成 T/I/L，把机号 2 读成 Z：ORMADAWTHT -> ORMADAW1HT，RKEYZERZHT -> RKEYZER2HT。
+    m = re.fullmatch(r"([A-Z]{5,12})([TILZ])HT", compact)
     if m and not re.search(r"\d", m.group(1)):
-        compact = f"{m.group(1)}1HT"
+        digit = "2" if m.group(2) == "Z" else "1"
+        compact = f"{m.group(1)}{digit}HT"
     return compact if _looks_like_terminal_id_value(compact) else None
 
 
@@ -4189,13 +4202,19 @@ def _pick_cdm_typed_near(idx: int, ordered, label_line, key: str) -> Optional[st
                 slope = max(-0.25, min(0.25, slope))
                 expected_y = label_cy + slope * (ocx - label_cx)
                 row_distance = abs(ocy - expected_y) / max(ly1 - ly0, 1.0)
-                score = (0, acct_boost, row_distance, conf, ox0 - label_right)
+                # 同行 OCR 变体（框坐标微小抖动 <= 0.4 行高）按置信度决胜，避免低置信噪点压过真值
+                row_band = max(0.0, row_distance - 0.4)
+                score = (0, acct_boost, row_band, conf, ox0 - label_right)
             else:
                 score = (0, acct_boost, conf, -y_overlap, ox0 - label_right)
         elif oy0 >= label_bottom - 20 and abs(ocx - label_cx) < 180:
-            # TIME 的正下方常是 DATE 列误读，降权
-            tier = 2 if kn == "time" else 1
-            score = (tier, acct_boost, conf, max(0.0, oy0 - label_bottom), abs(ocx - label_cx))
+            # TIME 的正下方常是 DATE 列误读，降权；对 TIME 优先更近的行与带分隔符 (: / .) 的时间
+            if kn == "time":
+                dy_band = int(max(0.0, oy0 - label_bottom) // 50)
+                has_sep = 0 if re.search(r"[:.]", raw) else 1
+                score = (2, dy_band, has_sep, conf, abs(ocx - label_cx))
+            else:
+                score = (1, acct_boost, conf, max(0.0, oy0 - label_bottom), abs(ocx - label_cx))
         else:
             dist = abs(ocx - label_cx) + abs(ocy - label_cy)
             if dist > 450:
@@ -4467,15 +4486,31 @@ def _repair_cdm_typed_fields(fields: dict, lines) -> dict:
         rejected_time = None
         if key == "TIME" and fields.get("TRACE"):
             trace = str(fields["TRACE"])
-            trace_rows = [
-                (_line_center_y(ln.box), max(p[1] for p in ln.box) - min(p[1] for p in ln.box))
-                for ln in ordered if _norm_label(ln.text) == "trace"
+            trace_labels = [
+                ln for ln in ordered if _norm_label(ln.text) == "trace"
             ]
-            # 例如 TRACE 1600 可以通过无冒号时间校验，但不能作为 TIME 的证据。
+
+            def _on_trace_row(ln) -> bool:
+                cy = _line_center_y(ln.box)
+                cx = _line_center_x(ln.box)
+                for lbl in trace_labels:
+                    lcy = _line_center_y(lbl.box)
+                    lcx = _line_center_x(lbl.box)
+                    lh = max(max(p[1] for p in lbl.box) - min(p[1] for p in lbl.box), 1.0)
+                    dx = lbl.box[1][0] - lbl.box[0][0]
+                    slope = (lbl.box[1][1] - lbl.box[0][1]) / dx if abs(dx) > 1 else 0.0
+                    slope = max(-0.25, min(0.25, slope))
+                    expected_y = lcy + slope * (cx - lcx)
+                    if abs(cy - expected_y) <= lh:
+                        return True
+                return False
+
+            # 例如 TRACE 1600（或同行的低置信 OCR 变体）可以通过无冒号时间校验，但不能作为 TIME 的证据。
             candidates = [
                 ln for ln in ordered
-                if ln.text.strip() != trace or not any(
-                    abs(_line_center_y(ln.box) - y) <= height for y, height in trace_rows
+                if not (
+                    _on_trace_row(ln)
+                    and (ln.text.strip() == trace or not re.search(r"[:.]", ln.text))
                 )
             ]
             if len(candidates) != len(ordered):
@@ -4693,7 +4728,7 @@ def _looks_like_cdm_notes_row_amount(amount: float, lines) -> bool:
         # 明细合计一致是总额强证据，优先于“常见面额”排除规则。
         if abs(row_total - amount) <= 0.01:
             return False
-    moneys: list = []
+    money_cands: list = []
     qty_ys: list = []
     deposit_label_y = _cdm_deposit_label_y(lines)
     notes_headers = [
@@ -4726,7 +4761,21 @@ def _looks_like_cdm_notes_row_amount(amount: float, lines) -> bool:
         val = _last_cdm_fused_money(t) if box_w > 700 else _parse_money(t)
         if val is None or val < 100 or val >= 50_000_000:
             continue
-        moneys.append(val)
+        has_dec = bool(re.search(r"[.,]\s*\d{2}\s*$", t))
+        conf = float(getattr(ln, "confidence", 0.0) or 0.0)
+        money_cands.append((y, val, has_dec, conf))
+    # 同行多个 OCR 变体优先带小数格式，避免丢小数点放大 100 倍的 500000 误判总额为行小计
+    money_groups: list = []
+    for item in sorted(money_cands):
+        if money_groups and abs(item[0] - money_groups[-1][0][0]) < 25:
+            money_groups[-1].append(item)
+        else:
+            money_groups.append([item])
+    moneys = []
+    for grp in money_groups:
+        dec_grp = [c for c in grp if c[2]]
+        active = dec_grp if dec_grp else grp
+        moneys.append(max(active, key=lambda c: c[3])[1])
     if len(qty_ys) < 2 or not moneys:
         return False
     # 多行张数 + 金额恰为常见面额面值（含 10,000）→ 行 AMOUNT，非存款总额
@@ -6284,8 +6333,14 @@ def _extract_cdm_cash_deposit_receipt(lines, bank: str, include_lines: bool) -> 
             key = "ACC NO" if label == "ACC. NO" else label
             fields.setdefault(key, value.lstrip(":： ").strip())
 
-    def right_values(label_variants, pattern, *, prefer_confidence: bool = False, strip_prefix: str = ""):
+    def right_values(label_variants, pattern, *, prefer_confidence: bool = False, strip_prefix: str = "", sibling_labels=()):
         norm_targets = {_norm_label(lbl) for lbl in label_variants}
+        sibling_norms = {_norm_label(lbl) for lbl in sibling_labels} - norm_targets
+        sibling_anchors = [
+            (_line_center_x(line.box), _line_center_y(line.box))
+            for line in lines
+            if _norm_label(line.text) in sibling_norms
+        ]
         matches = []
         for anchor in lines:
             if _norm_label(anchor.text) not in norm_targets:
@@ -6300,7 +6355,11 @@ def _extract_cdm_cash_deposit_receipt(lines, bank: str, include_lines: bool) -> 
                     continue
                 if _line_center_x(line.box) <= anchor_cx or min(point[0] for point in line.box) < max(left + (right - left) * 0.5, right - max(25.0, height * 0.4)):
                     continue
-                dy = abs(_line_center_y(line.box) - center_y)
+                line_cy = _line_center_y(line.box)
+                dy = abs(line_cy - center_y)
+                # Do not steal a value that sits vertically closer to a neighboring left-column label.
+                if any(abs(line_cy - sy) + 2.0 < dy for sx, sy in sibling_anchors if sx < _line_center_x(line.box)):
+                    continue
                 cleaned = line.text.strip().lstrip(":： ").strip()
                 if strip_prefix:
                     cleaned = re.sub(strip_prefix, "", cleaned, flags=re.IGNORECASE).strip()
@@ -6313,7 +6372,8 @@ def _extract_cdm_cash_deposit_receipt(lines, bank: str, include_lines: bool) -> 
         return [value for _, value in sorted(matches)]
 
     if bank == "seylan_bank":
-        seq_ids = right_values(["SEQ#"], r"\d{3,12}")
+        seylan_hdr_labels = ("DATE/TIME", "SEQ#", "ATM", "REF#", "CDM ID", "TRANSACTION NO")
+        seq_ids = right_values(["SEQ#"], r"\d{3,12}", sibling_labels=seylan_hdr_labels)
         if seq_ids:
             fields["SEQ#"] = seq_ids[0]
         elif fields.get("SEQ#") and (
@@ -6323,7 +6383,21 @@ def _extract_cdm_cash_deposit_receipt(lines, bank: str, include_lines: bool) -> 
         ):
             fields.pop("SEQ#", None)
 
-        refs = right_values(["REF#"], r"[A-Z0-9]{6,20}", prefer_confidence=True)
+        atms = [
+            v for v in right_values(["ATM"], r"[A-Z0-9]{4,16}", sibling_labels=seylan_hdr_labels)
+            if not _looks_like_label_text(v) and _norm_label(v) not in {"atm", "ref", "seq", "datetime"}
+        ]
+        if atms:
+            fields["ATM"] = atms[0]
+        elif fields.get("ATM") and (
+            _looks_like_label_text(fields["ATM"]) or _norm_label(fields["ATM"]) in {"atm", "ref", "seq", "datetime"}
+        ):
+            fields.pop("ATM", None)
+
+        refs = [
+            v for v in right_values(["REF#"], r"[A-Z0-9]{6,20}", prefer_confidence=True, sibling_labels=seylan_hdr_labels)
+            if v != fields.get("ATM")
+        ]
         if refs:
             fields["REF#"] = refs[0]
     else:
@@ -6547,14 +6621,40 @@ def _extract_ndb_receipt(lines, include_lines: bool) -> RepaymentResult:
         "Receipt ID", "Beneficiary Remarks", "Transaction Status",
     )
     fields = _build_label_fields(lines, labels, same_row=True)
-    amount_text = _match_label_value(lines, ["Amount"])
+    amount_candidates = []
+    for anchor in lines:
+        if _norm_label(anchor.text) != "amount":
+            continue
+        ax = _line_center_x(anchor.box)
+        ay = _line_center_y(anchor.box)
+        ah = max(p[1] for p in anchor.box) - min(p[1] for p in anchor.box)
+        for ln in lines:
+            if ln is anchor:
+                continue
+            cy = _line_center_y(ln.box)
+            cx = _line_center_x(ln.box)
+            if 0 < cy - ay <= max(160.0, ah * 4.5) and abs(cx - ax) <= 200.0:
+                txt = ln.text.strip()
+                m = re.fullmatch(r"(?i)(?:(?:l?kr|rs\.?)\s*)?(\d[\d,. ]*)", txt)
+                if m:
+                    has_curr = bool(re.match(r"(?i)^(?:lkr|rs\.?|kr)\b", txt))
+                    has_dec = bool(re.search(r"[.,]\d{2}$", txt.replace(" ", "")))
+                    if has_curr or has_dec:
+                        val = _parse_money(m.group(1))
+                        if val is not None and 0 < val < 50_000_000:
+                            full_curr = bool(re.match(r"(?i)^(?:lkr|rs\.?)", txt))
+                            amount_candidates.append((full_curr, has_dec, ln.confidence, val))
     amount = None
-    if amount_text and re.fullmatch(
-        r"(?i)\s*(?:(?:lkr|rs\.?)\s*)?\d[\d,. ]*\s*", amount_text
-    ):
-        candidate = _parse_money(amount_text)
-        if candidate is not None and 0 < candidate < 50_000_000:
-            amount = candidate
+    if amount_candidates:
+        amount = max(amount_candidates)[3]
+    else:
+        amount_text = _match_label_value(lines, ["Amount"])
+        if amount_text and re.fullmatch(
+            r"(?i)\s*(?:(?:l?kr|rs\.?)\s*)?\d[\d,. ]*\s*", amount_text
+        ):
+            candidate = _parse_money(amount_text)
+            if candidate is not None and 0 < candidate < 50_000_000:
+                amount = candidate
     if amount is not None:
         fields["Amount"] = f"{amount:,.2f}"
 
@@ -7057,7 +7157,16 @@ def _extract_sampath_cash_deposit(lines, include_lines: bool) -> RepaymentResult
     if not fields.get("CUSTOMER NAME"):
         name_cands = []
         for anchor in lines:
-            if not re.search(r"(?i)(?:cust|cast)[o0w].*n[am]n[es]", anchor.text):
+            # Handle full and thumb-occluded left edge: CUSTOMER NAME / STOMER NAME / TOMER NAME
+            m_inline = re.match(
+                r"(?i)^\s*(?:c[ua]st|st|t)?[o0w]m[eo]r\s*n[am][mn][es]\s*[:：]\s*(.+)$",
+                anchor.text.strip(),
+            )
+            if m_inline:
+                val = m_inline.group(1).strip()
+                if _looks_like_lak_artha_name(val):
+                    name_cands.append((anchor.confidence, val))
+            if not re.search(r"(?i)(?:(?:cust|cast)[o0w].*|(?:st|t)[o0w]m[eo]r\s*)n[am][mn][es]", anchor.text):
                 continue
             top, bottom = min(p[1] for p in anchor.box), max(p[1] for p in anchor.box)
             right = max(p[0] for p in anchor.box)
@@ -7081,7 +7190,15 @@ def _extract_sampath_cash_deposit(lines, include_lines: bool) -> RepaymentResult
     if re.fullmatch(r"(?i)cardless\s+(?:cash\s+)?deposit", transaction):
         fields["TRANSACTION"] = transaction
     else:
-        fields.pop("TRANSACTION", None)
+        txn_cands = [
+            (line.confidence, line.text.strip().upper())
+            for line in lines
+            if re.fullmatch(r"(?i)\s*cardless\s+(?:cash\s+)?deposit\s*", line.text)
+        ]
+        if txn_cands:
+            fields["TRANSACTION"] = max(txn_cands, key=lambda item: item[0])[1]
+        else:
+            fields.pop("TRANSACTION", None)
     # A slanted receipt can make the reference line overlap the status row.
     # Accept status values only when the text itself is a known status.
     status_candidates = set()
@@ -7479,37 +7596,41 @@ def _extract_peoples_bank_email_wrapped(lines) -> dict[str, str]:
             continue
         dedup_left.append((cy, y0, norm))
 
-    patterns: list[tuple[tuple[str, ...], str]] = [
-        (("instruction", "date"), "Instruction Date"),
-        (("transfer", "date"), "Transfer Date"),
-        (("reference", "no"), "Reference No."),
-        (("from", "account", "no"), "From Account No."),
-        (("to", "account", "no"), "To Account No."),
-        (("transfer", "amount"), "Transfer Amount"),
-        (("charges",), "Charges"),
-        (("total", "debit", "amount"), "Total Debit Amount"),
-        (("exchange", "rate"), "Exchange Rate"),
-        (("beneficiary", "name"), "Beneficiary Name"),
-        (("payment", "mode"), "Payment Mode"),
-        (("beneficiary", "bank", "name"), "Beneficiary Bank Name"),
-        (("bank", "name"), "Beneficiary Bank Name"),
-        (("beneficiary", "branch", "name"), "Beneficiary Branch Name"),
-        (("branch", "name"), "Beneficiary Branch Name"),
-        (("remark",), "Remark"),
-        (("remarks",), "Remark"),
-    ]
+    compact_labels = {
+        "instructiondate": "Instruction Date",
+        "transferdate": "Transfer Date",
+        "referenceno": "Reference No.",
+        "fromaccountno": "From Account No.",
+        "toaccountno": "To Account No.",
+        "transferamount": "Transfer Amount",
+        "charges": "Charges",
+        "totaldebitamount": "Total Debit Amount",
+        "exchangerate": "Exchange Rate",
+        "beneficiaryname": "Beneficiary Name",
+        "paymentmode": "Payment Mode",
+        "beneficiarybankname": "Beneficiary Bank Name",
+        "bankname": "Beneficiary Bank Name",
+        "beneficiarybranchname": "Beneficiary Branch Name",
+        "branchname": "Beneficiary Branch Name",
+        "remark": "Remark",
+        "remarks": "Remark",
+    }
 
     matched_rows: list[tuple[float, float, str]] = []
     i = 0
     while i < len(dedup_left):
         hit = None
-        for seq, label in patterns:
-            k = len(seq)
-            if i + k <= len(dedup_left) and tuple(t[2] for t in dedup_left[i : i + k]) == seq:
-                # Ensure consecutive wrapped words are vertically close (< 90px apart).
-                if all(abs(dedup_left[i + j + 1][0] - dedup_left[i + j][0]) < 90 for j in range(k - 1)):
-                    hit = (dedup_left[i][1], dedup_left[i + k - 1][0], label, k)
-                    break
+        for k in (3, 2, 1):
+            if i + k > len(dedup_left):
+                continue
+            # Ensure consecutive wrapped words are vertically close (< 90px apart).
+            if not all(abs(dedup_left[i + j + 1][0] - dedup_left[i + j][0]) < 90 for j in range(k - 1)):
+                continue
+            joined = "".join(t[2] for t in dedup_left[i : i + k])
+            label = compact_labels.get(joined)
+            if label:
+                hit = (dedup_left[i][1], dedup_left[i + k - 1][0], label, k)
+                break
         if hit:
             matched_rows.append((hit[0], hit[1], hit[2]))
             i += hit[3]
@@ -7528,7 +7649,7 @@ def _extract_peoples_bank_email_wrapped(lines) -> dict[str, str]:
 
     out: dict[str, str] = {}
     for idx, (y_top, y_bot, label) in enumerate(matched_rows):
-        y_low = y_top - 28
+        y_low = (y_top - 12) if idx > 0 else (y_top - 28)
         y_high = (matched_rows[idx + 1][0] - 12) if idx + 1 < len(matched_rows) else (y_bot + 120)
         parts = [txt for cy, txt in dedup_right if y_low <= cy <= y_high]
         if parts and label not in out:
@@ -7547,11 +7668,21 @@ def _extract_peoples_bank_email(lines, include_lines):
     # OCR often detects the aligned colon as part of a separate value box.
     fields = {key: re.sub(r"^\s*(?:[:：]\s*)+", "", value).strip()
               for key, value in fields.items()}
-    if not fields.get("Transfer Amount") or not fields.get("Reference No."):
+    if (
+        not fields.get("Transfer Amount")
+        or not fields.get("Reference No.")
+        or not fields.get("From Account No.")
+        or not fields.get("To Account No.")
+    ):
         wrapped = _extract_peoples_bank_email_wrapped(lines)
         for key, value in wrapped.items():
-            if value and (not fields.get(key) or (key == "Remark" and len(value) > len(fields.get(key, "")))):
+            if value and (
+                not fields.get(key)
+                or (key in {"Remark", "Payment Mode"} and len(value) > len(fields.get(key, "")))
+            ):
                 fields[key] = value
+    if fields.get("Transfer Date"):
+        fields["Transfer Date"] = re.sub(r"^(\d{4}-\d{2}-\d{2})(\d{2}:\d{2})$", r"\1 \2", fields["Transfer Date"])
     if fields.get("From", "").strip().lower() in {"to", "account", "no", "no."}:
         fields.pop("From", None)
     dt = _parse_datetime(fields.get("Transfer Date", "") or fields.get("Instruction Date", ""))
@@ -7744,7 +7875,10 @@ def _extract_wepay_confirmation(lines, include_lines: bool) -> RepaymentResult:
 def _is_receipt_details_transfer(lines) -> bool:
     blob = " ".join(ln.text.lower() for ln in lines)
     return (
-        ("fund transfer successfu" in blob)
+        ("fund transfer successfu" in blob or (
+            "transfer successfu" in blob
+            and ("transaction id" in blob or "receiver reference" in blob or "my reference" in blob)
+        ))
         and ("receipt details" in blob)
         and ("beneficiary" in blob or "paid from" in blob)
     )

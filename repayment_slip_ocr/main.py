@@ -1701,18 +1701,16 @@ def _is_unsupported_paper_deposit_form(lines: List[OcrLine]) -> bool:
         or "forcashdeposit" in text
         for text in normalized
     )
-    has_denom_grid = (
-        sum(
-            bool(
-                re.fullmatch(
-                    r"(?:10|20|50|100|200|500|1000|2000|5000)x|x(?:10|20|50|100|200|500|1000|2000|5000)",
-                    text,
-                )
+    denom_count = sum(
+        bool(
+            re.fullmatch(
+                r"(?:10|20|50|100|200|500|1000|2000|5000)x|x(?:10|20|50|100|200|500|1000|2000|5000)",
+                text,
             )
-            for text in normalized
         )
-        >= 2
+        for text in normalized
     )
+    has_denom_grid = denom_count >= 2
     has_depositor = any(
         "nameandaddressofthedepositor" in text
         or "nameaddressofdepositor" in text
@@ -1731,6 +1729,10 @@ def _is_unsupported_paper_deposit_form(lines: List[OcrLine]) -> bool:
     if has_title and sum(form_features) >= 2:
         return True
     if has_denom_grid and has_funds_purpose and (has_depositor or has_signature):
+        return True
+    has_teller_officer = any("teller" in text for text in normalized) and any("officer" in text for text in normalized)
+    has_counter_cues = any("section4" in text or "epositor" in text or "positor" in text or "refnumber" in text for text in normalized)
+    if denom_count >= 4 and (has_teller_officer or has_counter_cues):
         return True
     # The title may be cut off. Require the distinctive counter-form heading
     # and two independent form features rather than a generic deposit label.

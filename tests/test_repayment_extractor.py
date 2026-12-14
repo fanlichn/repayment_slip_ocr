@@ -6408,5 +6408,59 @@ def test_cdm_curved_receipt_local_slope_extracts_deposit_amount_and_drops_bogus_
     assert "Transaction Reference" not in r.fields
 
 
+def test_combank_ereceipt_beneflclary_ocr_typo_does_not_shift_rows():
+    """Transfer within ComBank：小字把 Beneficiary 误识为 Beneflclary 时仍应命中原行，不串行。"""
+    lines = [
+        _lr("Transfer within ComBank", 373, 528, 823, 590),
+        _lr("Bank Reference Number", 56, 609, 352, 654), _lr("0600087797236", 607, 620, 823, 668),
+        _lr("Sender's Account Number", 53, 651, 373, 696), _lr("86******78", 605, 656, 751, 708),
+        _lr("Sender's Name", 50, 692, 240, 735), _lr("MR W G CHANNAKA INDIKA KUMARA", 591, 704, 1024, 740),
+        _lr("Transfer Amount", 56, 731, 272, 774), _lr("1,300.00", 605, 742, 725, 791),
+        _lr("Transfer Currency", 53, 767, 283, 816), _lr("LKR", 604, 783, 659, 825),
+        _lr("Beneflclary Name", 43, 826, 251, 857), _lr("LAK ARTHA SERVICES (PVT) LTD", 586, 826, 961, 854),
+        _lr("Beneficiary's Account Currency", 41, 865, 416, 904), _lr("LKR", 586, 868, 643, 899),
+        _lr("Beneflclary Account Number", 40, 907, 387, 943), _lr("1001096962", 591, 907, 750, 938),
+        _lr("Beneficiary's Account Narration", 43, 943, 421, 979), _lr("0767706012", 591, 943, 750, 974),
+        _lr("Transaction Date/Time", 40, 982, 323, 1018), _lr("13/12/2026 10:07 PM", 595, 976, 875, 1024),
+        _lr("Payment Date", 43, 1024, 213, 1054), _lr("13-12-26", 596, 1015, 716, 1061),
+        _lr("Status", 43, 1060, 124, 1091), _lr("Completed", 591, 1060, 727, 1091),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "commercial_bank"
+    assert r.amount == 1300.0
+    assert r.fields["Beneficiary Name"] == "LAK ARTHA SERVICES (PVT) LTD"
+    assert r.fields["Beneficiary's Account Currency"] == "LKR"
+    assert r.fields["Beneficiary Account Number"] == "1001096962"
+    assert r.fields["Beneficiary's Account Narration"] == "0767706012"
+
+
+def test_nsb_pay_glued_beneficiary_name_and_no_back_button_leak():
+    """NSB Pay：无空格粘连的 Beneficiary Namelak artha 应正常提取，且底部 BACK 不粘入 Customer Name。"""
+    lines = [
+        _lr("Payment Details", 218, 420, 531, 462),
+        _lr("11-12-2026 01:54 PM", 680, 336, 902, 355),
+        _lr("FUND TRANSFER", 450, 705, 662, 743),
+        _lr("Rs. 671.00", 459, 765, 651, 818),
+        _lr("Beneficiary Namelak artha services (pvt) ltd", 278, 844, 836, 875),
+        _lr("Fee", 274, 902, 329, 937), _lr("Rs. 25.00", 704, 902, 834, 939),
+        _lr("To Account No", 271, 959, 470, 999), _lr("****6962", 707, 959, 837, 1002),
+        _lr("To Bank", 269, 1017, 390, 1063), _lr("Commercial Bank PLC", 547, 1028, 832, 1059),
+        _lr("Description", 274, 1083, 428, 1121), _lr("loan", 770, 1084, 835, 1126),
+        _lr("Paid Using", 273, 1136, 420, 1183), _lr("****1969 (satheeshkala)", 515, 1140, 832, 1185),
+        _lr("Transaction ID", 278, 1207, 461, 1238), _lr("1633339440", 662, 1205, 838, 1244),
+        _lr("Customer Name", 276, 1264, 486, 1300), _lr("muththaiya satheeskala", 519, 1264, 832, 1304),
+        _lr("BACK", 510, 1379, 596, 1421),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "nsb"
+    assert r.amount == 671.0
+    assert r.fields["Beneficiary Name"] == "Lak Artha (Pvt) Ltd"
+    assert r.fields["Customer Name"] == "muththaiya satheeskala"
+    assert r.fields["Date & Time"] == "2026-12-11 13:54:00"
+
+
+
 
 

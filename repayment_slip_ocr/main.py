@@ -1961,6 +1961,32 @@ def _recognize_impl(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
                     candidate = _extract_timed(probe, include_lines=include_lines, pass_name="combank_cardless_status")
                     if (candidate.fields or {}).get("TRANSACTION STATUS"):
                         unique, result = probe, candidate
+    if result.bank == "nsb" and not result.datetime:
+        source = _variant_img(variants, "color_raw")
+        if source is not None:
+            height, width = source.shape[:2]
+            pd_ys = [
+                min(p[1] for p in ln.box)
+                for ln in unique
+                if _norm_main_label(ln.text).startswith(("paymentdetail", "goodafternoon", "goodmorning", "goodevening"))
+            ]
+            if pd_ys:
+                anchor_y = int(min(pd_ys))
+                y0 = max(0, anchor_y - max(36, int(height * 0.025)))
+                y1 = min(height, anchor_y + max(18, int(height * 0.012)))
+                x0 = int(width * 0.48)
+                x1 = int(width * 0.98)
+                crop = source[y0:y1, x0:x1]
+                if crop.size > 0:
+                    up = cv2.resize(crop, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+                    with stage("ocr_nsb_pay_datetime"):
+                        raw_extra = _engine.recognize(up)
+                    extra = _offset_ocr_lines(raw_extra, dy=float(y0), dx=float(x0), scale=2.0)
+                    if extra:
+                        probe = dedup_lines(unique + extra)
+                        candidate = _extract_timed(probe, include_lines=include_lines, pass_name="nsb_pay_datetime")
+                        if candidate.datetime:
+                            unique, result = probe, candidate
     if result.bank == "sampath_bank" and not (result.fields or {}).get("REFNO"):
         source = _variant_img(variants, "color_raw")
         if source is not None:

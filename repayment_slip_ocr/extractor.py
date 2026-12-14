@@ -3680,8 +3680,11 @@ def _norm_label(s: str) -> str:
     """标签归一化：去非字母数字，并还原常见 OCR 字母数字混淆（0→O、1→I）。"""
     s = re.sub(r"[^a-z0-9]", "", s.lower())
     s = s.replace("0", "o").replace("1", "i")
-    # Vishwa 等版式常见 beneficiary 拼写损坏
-    for bad in ("beneficlary", "beneflciary", "beneticlary", "benefciary"):
+    # Vishwa / ComBank 等版式常见 beneficiary 拼写损坏（含双 i→l 的 beneflclary）
+    for bad in (
+        "beneficlary", "beneflciary", "beneflclary", "beneticlary",
+        "benefciary", "benefldary", "benefidary", "beneficary", "benerdary",
+    ):
         s = s.replace(bad, "beneficiary")
     # CDM「DEPOSIT AMOUNT」常被读成 AMCUNT / AMOUNI；App「Reference」常被读成 Relerence / referenc
     s = s.replace("amcunt", "amount").replace("amouni", "amount").replace("arnount", "amount")
@@ -8429,11 +8432,24 @@ def _extract_nsb_pay_receipt(lines, include_lines: bool) -> RepaymentResult:
         "Beneficiary Name", "Fee", "To Account No", "To Bank",
         "Description", "Paid Using", "Transaction ID", "Customer Name",
     )
-    fields = _build_label_fields(lines, labels, same_row=True)
-    ordered = _sorted_by_y(lines)
+    filtered = [ln for ln in lines if _norm_label(ln.text) != "back"]
+    fields = _build_label_fields(filtered, labels, same_row=True)
+    if not fields.get("Beneficiary Name"):
+        for ln in filtered:
+            m = re.match(
+                r"(?i)^\s*benef[il1]c[il1]?a?ry\s*name\s*[:：]?\s*(.+)$",
+                ln.text.strip(),
+            )
+            if m and m.group(1).strip():
+                fields["Beneficiary Name"] = m.group(1).strip()
+                break
+    ordered = _sorted_by_y(filtered)
     amount = None
     ft_y = next((_line_center_y(ln.box) for ln in ordered if _norm_label(ln.text) == "fundtransfer"), None)
-    benef_y = next((_line_center_y(ln.box) for ln in ordered if _norm_label(ln.text) == "beneficiaryname"), None)
+    benef_y = next(
+        (_line_center_y(ln.box) for ln in ordered if _norm_label(ln.text).startswith("beneficiaryname")),
+        None,
+    )
     for ln in ordered:
         cy = _line_center_y(ln.box)
         if ft_y is not None and cy <= ft_y:

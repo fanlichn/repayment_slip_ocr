@@ -287,3 +287,39 @@ def test_sampath_missing_refno_triggers_direct_window_recovery(monkeypatch):
     assert calls
     assert result["REFNO"] == "A001978120261210165451-03"
 
+
+def test_combank_total_deposit_cdm_preserves_blank_reference_as_null(monkeypatch):
+    def line(text, x0, y0, x1, y1, conf=0.98):
+        return OcrLine(text=text, confidence=conf, box=[[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+
+    primary = [
+        line("COMMERCIAL BANK", 200, 100, 600, 150),
+        line("CASH DEPOSIT", 300, 220, 520, 260),
+        line("DATE/TIME", 120, 300, 260, 330), line("2026/12/10 14:56:38", 400, 300, 680, 330),
+        line("BRANCH", 120, 340, 240, 370), line("NEGOMBO", 400, 340, 560, 370),
+        line("CDM ID", 120, 380, 240, 410), line("00013001", 400, 380, 560, 410),
+        line("TRANSACTION NO", 120, 420, 320, 450), line("202612101456544", 400, 420, 660, 450),
+        line("CONTACT NO", 120, 460, 280, 490), line("0765665624", 400, 460, 580, 490),
+        line("REFERENCE", 120, 500, 280, 530),
+        line("ACCOUNT DETAILS", 280, 560, 540, 595),
+        line("ACC. NO", 120, 620, 240, 650), line("1001096962", 340, 620, 540, 650),
+        line("NAME", 120, 660, 220, 690), line("LAK ARTHA SERVICES", 340, 660, 640, 690),
+        line("Total Deposit:", 120, 820, 340, 860), line("1 - Rs. 500.00", 420, 820, 640, 860),
+        line("Transaction Successful", 240, 940, 580, 980),
+    ]
+
+    class Engine:
+        def recognize(self, image):
+            return primary
+
+    image = np.zeros((1000, 800, 3), dtype=np.uint8)
+    monkeypatch.setattr(main, "_engine", Engine())
+    monkeypatch.setattr(main, "load_image", lambda data: image)
+    monkeypatch.setattr(main, "build_variants", lambda *args, **kwargs: [{"name": "color_raw", "img": image}])
+    result = main._recognize_impl(b"image")
+    assert result["success"] is True
+    assert result["bank"] == "COMMERCIAL_BANK"
+    assert "REFERENCE" in result
+    assert result["REFERENCE"] is None
+
+

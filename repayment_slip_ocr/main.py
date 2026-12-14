@@ -123,7 +123,10 @@ def _add_cdm_explicit_nulls(
 ) -> None:
     """票面有空标签时明确返回 null；仅依据识别到的标签，不臆造字段。"""
     is_digital = getattr(result, "doc_type", None) == "digital_cash_deposit_slip"
-    if not _is_cdm_result(result) and not is_digital:
+    is_total_deposit_cdm = getattr(result, "doc_type", None) == "cash_deposit_slip" and (
+        "CDM ID" in out or "TOTAL DEPOSIT" in out
+    )
+    if not _is_cdm_result(result) and not is_digital and not is_total_deposit_cdm:
         return
     compacts = [re.sub(r"[^a-z]", "", ln.text.lower()) for ln in lines]
     if is_digital and "customername" in compacts:
@@ -132,6 +135,8 @@ def _add_cdm_explicit_nulls(
         out.setdefault("NARRATION", None)
     if any("mobileno" in text or "obileno" in text for text in compacts):
         out.setdefault("MOBILE NO.", None)
+    if is_total_deposit_cdm and any(text == "reference" for text in compacts):
+        out.setdefault("REFERENCE", None)
 
 
 def _line_center_y(box) -> float:

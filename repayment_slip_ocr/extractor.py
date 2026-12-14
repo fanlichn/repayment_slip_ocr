@@ -6451,6 +6451,19 @@ def _extract_cdm_cash_deposit_receipt(lines, bank: str, include_lines: bool) -> 
         contacts = right_values(["CONTACT NO"], r"0\d{8,11}", prefer_confidence=True)
         if contacts:
             fields["CONTACT NO"] = contacts[0]
+        ref_vals = [
+            v for v in right_values(
+                ["REFERENCE"],
+                r"[A-Za-z0-9][A-Za-z0-9 /._-]{0,39}",
+                prefer_confidence=True,
+                sibling_labels=("CONTACT NO", "TRANSACTION NO", "ACCOUNT DETAILS"),
+            )
+            if v != fields.get("CONTACT NO")
+            and v != fields.get("TRANSACTION NO")
+            and not _looks_like_label_text(v)
+        ]
+        if ref_vals:
+            fields["REFERENCE"] = ref_vals[0]
 
     txns = right_values(["TRANSACTION NO"], r"\d{8,24}", prefer_confidence=True)
     if txns:

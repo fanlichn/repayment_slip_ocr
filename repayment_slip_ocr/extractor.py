@@ -138,6 +138,35 @@ def _cdm_skew_slope(lines) -> float:
     return median
 
 
+def _local_cdm_label_slope(lines, label_line) -> float:
+    """Estimate local text slope around a curved CDM DEPOSIT AMOUNT row."""
+    box = label_line.box
+    if not box or len(box) < 4:
+        return 0.0
+    dx = box[1][0] - box[0][0]
+    if dx < 80:
+        return 0.0
+    label_slope = (box[1][1] - box[0][1]) / dx
+    if not 0.06 <= abs(label_slope) <= 0.30:
+        return 0.0
+    label_cy = _line_center_y(box)
+    agreeing = [label_slope]
+    for other in lines:
+        if other is label_line or not other.box or len(other.box) < 4:
+            continue
+        if abs(_line_center_y(other.box) - label_cy) > 260.0:
+            continue
+        odx = other.box[1][0] - other.box[0][0]
+        if odx < 80 or float(getattr(other, "confidence", 0.0) or 0.0) < 0.8:
+            continue
+        os = (other.box[1][1] - other.box[0][1]) / odx
+        if abs(os - label_slope) <= 0.045:
+            agreeing.append(os)
+    if len(agreeing) < 3:
+        return 0.0
+    return statistics.median(agreeing)
+
+
 def _is_rotated_box(box) -> bool:
     """检测非水平/垂直的旋转文本框（如截图上的斜向水印、批注）。
 
@@ -770,6 +799,11 @@ def _money_near_label_right(lines, label_line, max_dy: float = 260.0) -> Optiona
         label_line.text
     )
     skip_denoms = label_is_deposit and _has_notes_value_table(lines)
+    slope = (
+        (_cdm_skew_slope(lines) or _local_cdm_label_slope(lines, label_line))
+        if (label_is_deposit and not tall)
+        else 0.0
+    )
     cands: list = []
     for other in lines:
         if other is label_line:
@@ -790,7 +824,8 @@ def _money_near_label_right(lines, label_line, max_dy: float = 260.0) -> Optiona
         ox0 = min(p[0] for p in other.box)
         ocx = _line_center_x(other.box)
         ocy = _line_center_y(other.box)
-        dy = abs(ocy - ly)
+        expected_y = ly + slope * (ocx - label_cx) if slope != 0.0 else ly
+        dy = abs(ocy - expected_y)
         dx = abs(ocx - label_cx)
         if tall:
             # 竖排同列：允许较大纵向间距（金额在标签上方）
@@ -1728,10 +1763,15 @@ def _extract_references(lines) -> ReferencesOut:
     refs.remarks = _extract_remarks(lines)
 
     # 无标签的独立参考号（如 BOC "UFT7304438337322"）：字母前缀 + 长数字的单行
-    if not refs.transaction_id:
+    # 现金存款 CDM 小票无此类独立参考号，避免 "NER1001096962" / "KR100000200" 误当参考号
+    full_low = " ".join(ln.text.lower() for ln in lines)
+    is_cdm_slip = "cardless deposit" in full_low or "deposit amount" in full_low
+    if not refs.transaction_id and not is_cdm_slip:
         for ln in _sorted_by_y(lines):
             t = ln.text.strip()
-            if re.fullmatch(r"[A-Za-z]{2,5}\d{9,}", t):
+            if re.fullmatch(r"[A-Za-z]{2,5}\d{9,}", t) and not re.match(
+                r"(?i)^(?:l?kr|rs|ner|ber|acc)", t
+            ):
                 refs.transaction_id = t
                 break
     return refs
@@ -1759,11 +1799,12 @@ def _find_deposit_breakdown(lines, total_amount: Optional[float] = None) -> List
 def _reliable_explicit_cdm_deposit_amount(lines) -> Optional[float]:
     """只取 DEPOSIT AMOUNT 同行右侧、带小数格式的明确总额证据。"""
     ordered = _sorted_by_y(lines)
-    slope = _cdm_skew_slope(lines)
+    global_slope = _cdm_skew_slope(lines)
     for label in ordered:
         norm = _norm_label(label.text)
         if "depositamount" not in norm:
             continue
+        slope = global_slope if global_slope != 0.0 else _local_cdm_label_slope(lines, label)
         label_cy = _line_center_y(label.box)
         label_right = max(p[0] for p in label.box)
         label_h = max(p[1] for p in label.box) - min(p[1] for p in label.box)

@@ -6328,10 +6328,28 @@ def _extract_dialog_pay_receipt(lines, include_lines: bool) -> RepaymentResult:
 
 def _is_seylan_cash_deposit(lines) -> bool:
     text = " ".join(line.text.lower() for line in lines)
-    return bool(re.search(r"\bseylan\b", text)) and all(
-        re.search(pattern, text)
-        for pattern in (r"\bcash\s+deposit\b", r"\baccount\s+details\b", r"\btotal\s+deposit\b")
+    if not re.search(r"\bseylan\b", text):
+        return False
+    if not re.search(r"\bcash\s+[do]eposit\b", text):
+        return False
+    norms = {_norm_label(line.text) for line in lines}
+    cues = (
+        "accountdetails" in norms or bool(re.search(r"\baccount\s+details\b", text)),
+        "totaldeposit" in norms
+        or bool(re.search(r"\btotal\s+de[bpn]osit\b", text))
+        or any(
+            re.fullmatch(r"(?:total|[il1|])?de[bpn]osit", _norm_label(ln.text))
+            for ln in lines
+        ),
+        bool(re.search(r"\bde[mn]o[ms]?inations?\b", text)),
+        "cdmid" in norms
+        or "cdm id" in text
+        or "seq" in norms
+        or "atm" in norms
+        or "ref" in norms
+        or bool(re.search(r"(?:tran)?saction\s*no\b", text)),
     )
+    return sum(cues) >= 2
 
 
 def _is_combank_cdm_cash_deposit(lines) -> bool:
@@ -6377,8 +6395,8 @@ def _extract_cdm_cash_deposit_receipt(lines, bank: str, include_lines: bool) -> 
             key = "ACC NO" if label == "ACC. NO" else label
             fields.setdefault(key, value.lstrip(":： ").strip())
 
-    def right_values(label_variants, pattern, *, prefer_confidence: bool = False, strip_prefix: str = "", sibling_labels=()):
-        norm_targets = {_norm_label(lbl) for lbl in label_variants}
+    def right_values(label_variants, pattern, *, prefer_confidence: bool = False, strip_prefix: str = "", sibling_labels=(), norm_targets_override=None):
+        norm_targets = norm_targets_override if norm_targets_override is not None else {_norm_label(lbl) for lbl in label_variants}
         sibling_norms = {_norm_label(lbl) for lbl in sibling_labels} - norm_targets
         sibling_anchors = [
             (_line_center_x(line.box), _line_center_y(line.box))
@@ -6394,15 +6412,22 @@ def _extract_cdm_cash_deposit_receipt(lines, bank: str, include_lines: bool) -> 
             anchor_cx = _line_center_x(anchor.box)
             center_y = _line_center_y(anchor.box)
             height = max(point[1] for point in anchor.box) - min(point[1] for point in anchor.box)
+            anchor_dx = anchor.box[1][0] - anchor.box[0][0]
+            anchor_slope = (
+                max(-0.2, min(0.2, (anchor.box[1][1] - anchor.box[0][1]) / anchor_dx))
+                if abs(anchor_dx) > 40
+                else 0.0
+            )
             for line in lines:
                 if line is anchor:
                     continue
                 if _line_center_x(line.box) <= anchor_cx or min(point[0] for point in line.box) < max(left + (right - left) * 0.5, right - max(25.0, height * 0.4)):
                     continue
                 line_cy = _line_center_y(line.box)
-                dy = abs(line_cy - center_y)
+                expected_y = center_y + anchor_slope * (_line_center_x(line.box) - anchor_cx)
+                dy = min(abs(line_cy - center_y), abs(line_cy - expected_y))
                 # Do not steal a value that sits vertically closer to a neighboring left-column label.
-                if any(abs(line_cy - sy) + 2.0 < dy for sx, sy in sibling_anchors if sx < _line_center_x(line.box)):
+                if any(abs(line_cy - sy) + 2.0 < abs(line_cy - center_y) for sx, sy in sibling_anchors if sx < _line_center_x(line.box)):
                     continue
                 cleaned = line.text.strip().lstrip(":： ").strip()
                 if strip_prefix:
@@ -6466,6 +6491,19 @@ def _extract_cdm_cash_deposit_receipt(lines, bank: str, include_lines: bool) -> 
             fields["REFERENCE"] = ref_vals[0]
 
     txns = right_values(["TRANSACTION NO"], r"\d{8,24}", prefer_confidence=True)
+    if not txns:
+        txns = right_values(["NSACTION NO", "SACTION NO", "ACTION NO"], r"\d{8,24}", prefer_confidence=True)
+    if not txns:
+        inline_txns = []
+        for line in lines:
+            m = re.search(
+                r"(?i)(?:tran|ns|s)?action\s*no\.?\s*[:：]?\s*(\d{8,24})\b",
+                line.text.strip(),
+            )
+            if m:
+                inline_txns.append((-line.confidence, m.group(1)))
+        if inline_txns:
+            txns = [val for _, val in sorted(inline_txns)]
     if txns:
         fields["TRANSACTION NO"] = txns[0]
     elif fields.get("TRANSACTION NO") and not re.fullmatch(r"\d{6,24}", fields["TRANSACTION NO"]):
@@ -6496,9 +6534,14 @@ def _extract_cdm_cash_deposit_receipt(lines, bank: str, include_lines: bool) -> 
     )
     if not acc_vals:
         for line in lines:
-            m = re.match(r"(?i)^\s*acc\.?\s*no\.?\s*[:：]?\s*([\d*xX]{6,20})\s*$", line.text.strip())
+            m = re.match(
+                r"(?i)^\s*(?:acc\.?\s*no\.?\s*[:：]?|no\.?\s*[:：]?)\s*([\d*xX]{6,20})\s*$",
+                line.text.strip(),
+            )
             if m:
-                acc_vals.append(m.group(1))
+                val = m.group(1)
+                if re.match(r"(?i)^\s*acc", line.text) or re.search(r"[*xX]{3,}", val):
+                    acc_vals.append(val)
     if acc_vals:
         fields["ACC NO"] = acc_vals[0]
 
@@ -6506,16 +6549,57 @@ def _extract_cdm_cash_deposit_receipt(lines, bank: str, include_lines: bool) -> 
         v for v in right_values(["NAME"], r"[A-Za-z][A-Za-z0-9 .,&'()-]{2,}", prefer_confidence=True)
         if not _looks_like_label_text(v) and not re.search(r"\d{6,}", v)
     ]
+    if not names and bank == "seylan_bank":
+        acc_ys = [
+            _line_center_y(line.box)
+            for line in lines
+            if "accountdetails" in _norm_label(line.text)
+            or (fields.get("ACC NO") and fields["ACC NO"] in line.text)
+        ]
+        denom_ys = [
+            _line_center_y(line.box)
+            for line in lines
+            if re.search(r"\bde[mn]o[ms]?inations?\b", line.text.lower())
+            or re.fullmatch(r"(?:total|[il1|])?de[bpn]osit", _norm_label(line.text))
+        ]
+        if acc_ys:
+            top_y = max(acc_ys)
+            bot_y = min(denom_ys) if denom_ys else float("inf")
+            name_candidates = []
+            for line in lines:
+                cy = _line_center_y(line.box)
+                if not (top_y < cy < bot_y):
+                    continue
+                cleaned = line.text.strip().lstrip(":： ").strip()
+                if (
+                    re.fullmatch(r"[A-Za-z][A-Za-z0-9 .,&'()-]{2,}", cleaned)
+                    and not _looks_like_label_text(cleaned)
+                    and not re.search(r"\d{6,}", cleaned)
+                    and not re.search(r"(?:account\s*details|de[mn]o[ms]?inations?|total\s*de[bpn]osit)", cleaned, re.I)
+                ):
+                    name_candidates.append((not _looks_like_lak_artha_name(cleaned), -line.confidence, cleaned))
+            if name_candidates:
+                names = [sorted(name_candidates)[0][2]]
     if names:
         fields["NAME"] = names[0]
 
+    dt_labels = ["DATE/TIME"]
     dt_full = right_values(
-        ["DATE/TIME"],
+        dt_labels,
         r"\d{2,4}[./-]\d{1,2}[./-]\d{2,4}\s*(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?",
         prefer_confidence=True,
     )
-    dates = right_values(["DATE/TIME"], r"\d{1,4}[./-]\d{1,2}[./-]\d{2,4}", prefer_confidence=True)
-    times = right_values(["DATE/TIME"], r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?", prefer_confidence=True)
+    dates = right_values(dt_labels, r"\d{1,4}[./-]\d{1,2}[./-]\d{2,4}", prefer_confidence=True)
+    times = right_values(dt_labels, r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?", prefer_confidence=True)
+    if not dt_full and not dates:
+        clipped_dt_labels = ["ATE/TIME", "TE/TIME", "E/TIME"]
+        dt_full = right_values(
+            clipped_dt_labels,
+            r"\d{2,4}[./-]\d{1,2}[./-]\d{2,4}\s*(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?",
+            prefer_confidence=True,
+        )
+        dates = right_values(clipped_dt_labels, r"\d{1,4}[./-]\d{1,2}[./-]\d{2,4}", prefer_confidence=True)
+        times = right_values(clipped_dt_labels, r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?", prefer_confidence=True)
     if dt_full:
         dt = _parse_datetime(dt_full[0])
     elif dates and times:
@@ -6527,16 +6611,59 @@ def _extract_cdm_cash_deposit_receipt(lines, bank: str, include_lines: bool) -> 
     if dt:
         fields["Date & Time"] = dt.replace("T", " ")
 
+    if (
+        bank == "seylan_bank"
+        and not fields.get("CDM ID")
+        and not fields.get("SEQ#")
+        and not fields.get("ATM")
+        and fields.get("TRANSACTION NO")
+        and dt
+    ):
+        dt_ys = [
+            _line_center_y(line.box)
+            for line in lines
+            if re.search(r"\d{2,4}[./-]\d{1,2}[./-]\d{2,4}\s*(?:[01]?\d|2[0-3]):[0-5]\d", line.text)
+        ]
+        txn_ys = [
+            _line_center_y(line.box)
+            for line in lines
+            if fields["TRANSACTION NO"] in line.text
+        ]
+        if dt_ys and txn_ys:
+            top_y, bot_y = min(dt_ys), max(txn_ys)
+            cdm_between = [
+                (-line.confidence, line.text.strip())
+                for line in lines
+                if top_y < _line_center_y(line.box) < bot_y
+                and re.fullmatch(r"\d{6,10}", line.text.strip())
+            ]
+            if cdm_between:
+                fields["CDM ID"] = sorted(cdm_between)[0][1]
+
     # 支持 "5 - Rs. 9,000.00" 或 "Rs. 9,000.00" 或同行 "Total Deposit: 5 - Rs. 9,000.00"
+    total_pattern = r"(?:\d+\s*[-–]\s*)?(?:r[sc]\.?\s*|lkr\s*)?\d[\d,. ]*[.,]\s*\d{2}"
     totals = right_values(
         ["TOTAL DEPOSIT", "Total Deposit"],
-        r"(?:\d+\s*[-–]\s*)?(?:rs\.?\s*|lkr\s*)?\d[\d,. ]*[.,]\s*\d{2}",
+        total_pattern,
         prefer_confidence=True,
     )
     if not totals:
+        clipped_total_norms = {
+            _norm_label(line.text)
+            for line in lines
+            if re.fullmatch(r"(?:total|[il1|])?de[bpn]osit", _norm_label(line.text))
+        }
+        if clipped_total_norms:
+            totals = right_values(
+                [],
+                total_pattern,
+                prefer_confidence=True,
+                norm_targets_override=clipped_total_norms,
+            )
+    if not totals:
         spaced_totals = right_values(
             ["TOTAL DEPOSIT", "Total Deposit"],
-            r"(?:\d+\s*[-–]\s*)?(?:rs\.?\s*|lkr\s*)?\d[\d,]*\s+\d{2}",
+            r"(?:\d+\s*[-–]\s*)?(?:r[sc]\.?\s*|lkr\s*)?\d[\d,]*\s+\d{2}",
             prefer_confidence=True,
         )
         totals = [re.sub(r"\s+(\d{2})$", r".\1", spaced_totals[0])] if spaced_totals else []
@@ -7929,6 +8056,66 @@ def _extract_wepay_confirmation(lines, include_lines: bool) -> RepaymentResult:
     )
 
 
+def _is_marx_payment_result(lines) -> bool:
+    blob = " ".join(ln.text.lower() for ln in lines)
+    return bool(re.search(r"\bmarx\s+tr[il1]d\b", blob)) and (
+        "payment result" in blob
+        or "payment successful" in blob
+        or "pay_by_" in blob
+    )
+
+
+def _extract_marx_payment_result(lines, include_lines: bool) -> RepaymentResult:
+    """Extract Marx in-app Payment Result confirmations (Amount, Marx TrId, Method, Status)."""
+    fields = _build_label_fields(lines, ("Amount", "Method", "Status"), same_row=True)
+    amount = _parse_money(fields.get("Amount", ""))
+    if amount is None:
+        for ln in lines:
+            m = re.search(r"(?i)\b(?:lkr|rs\.?)\s*([\d,]+\.\d{2}|\d[\d,]*)", ln.text)
+            if m:
+                amount = _parse_money(m.group(1))
+                if amount is not None:
+                    break
+    if amount is not None:
+        fields["Amount"] = f"LKR {amount:,.2f}"
+
+    trid_anchors = [ln for ln in lines if _norm_label(ln.text) in {"marxtrid", "marxtrld"}]
+    trid = None
+    if trid_anchors:
+        anchor = max(trid_anchors, key=lambda ln: ln.confidence)
+        anchor_right = max(p[0] for p in anchor.box)
+        anchor_cy = _line_center_y(anchor.box)
+        anchor_h = max(20.0, max(p[1] for p in anchor.box) - min(p[1] for p in anchor.box))
+        amt_ys = [max(p[1] for p in ln.box) for ln in lines if _norm_label(ln.text) == "amount" and max(p[1] for p in ln.box) < anchor_cy]
+        mth_ys = [min(p[1] for p in ln.box) for ln in lines if _norm_label(ln.text) == "method" and min(p[1] for p in ln.box) > anchor_cy]
+        top_bound = max(amt_ys) + 5.0 if amt_ys else anchor_cy - anchor_h * 2.5
+        bot_bound = min(mth_ys) - 5.0 if mth_ys else anchor_cy + anchor_h * 2.5
+        rows: list = []
+        for ln in _sorted_by_y(lines):
+            cy = _line_center_y(ln.box)
+            if not (top_bound < cy < bot_bound):
+                continue
+            if min(p[0] for p in ln.box) <= anchor_right:
+                continue
+            txt = ln.text.strip()
+            if not txt:
+                continue
+            if rows and abs(cy - rows[-1][0]) < 20:
+                if ln.confidence > rows[-1][1]:
+                    rows[-1] = (cy, ln.confidence, txt)
+            else:
+                rows.append((cy, ln.confidence, txt))
+        if rows:
+            trid = "".join(part for _, _, part in rows)
+            fields["Marx TrId"] = trid
+
+    return _receipt_result(
+        lines, fields, bank="marx", payer=PartyOut(), payee=PartyOut(),
+        amount=amount, fee=None, total=amount, dt=None,
+        reference=trid, remarks=None, include_lines=include_lines,
+    )
+
+
 def _is_receipt_details_transfer(lines) -> bool:
     blob = " ".join(ln.text.lower() for ln in lines)
     return (
@@ -8630,6 +8817,8 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
 
     if _is_wepay_confirmation(lines):
         return _extract_wepay_confirmation(lines, include_lines)
+    if _is_marx_payment_result(lines):
+        return _extract_marx_payment_result(lines, include_lines)
     if _is_seylan_mobile_receipt(lines):
         return _extract_seylan_mobile_receipt(lines, include_lines)
     if _is_receipt_details_transfer(lines):

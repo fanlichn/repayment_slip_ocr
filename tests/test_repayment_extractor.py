@@ -6461,6 +6461,77 @@ def test_nsb_pay_glued_beneficiary_name_and_no_back_button_leak():
     assert r.fields["Date & Time"] == "2026-12-11 13:54:00"
 
 
+def test_seylan_cash_deposit_clipped_left_edge_tilted_and_rc_total():
+    """Seylan CDM 凭条左缘裁切（E/TIME、SACTION NO、NO***、I Denosit）且倾斜、Rs 误读为 Rc 时应完整提取。"""
+    def poly(text, box, conf):
+        return OcrLine(text=text, confidence=conf, box=box)
+
+    lines = [
+        poly("SEYLAN", [[506, 264], [1836, 148], [1852, 323], [522, 438]], 0.84),
+        poly("CASH DEPOSIT", [[538, 803], [1243, 723], [1258, 842], [552, 922]], 0.94),
+        poly("E/TIME", [[0, 1086], [319, 1064], [329, 1205], [0, 1227]], 0.86),
+        poly("2026/12/14 13:40:00", [[762, 1010], [1941, 932], [1950, 1060], [771, 1137]], 0.95),
+        poly("10900001", [[771, 1142], [1258, 1102], [1268, 1217], [780, 1257]], 0.99),
+        poly("SACTION NO :202612141340887", [[0, 1325], [1705, 1191], [1716, 1331], [8, 1465]], 0.91),
+        poly("ACCOUNT DETAILS", [[419, 1549], [1341, 1485], [1350, 1604], [428, 1669]], 0.94),
+        poly("NO**********08001", [[44, 1827], [1427, 1731], [1438, 1888], [55, 1984]], 0.88),
+        poly("LAK ARTHA SERVICES (PVT) LT", [[263, 1949], [2181, 1846], [2189, 1991], [271, 2093]], 0.89),
+        poly("AMOUNT & DENOSINATIONS", [[271, 2276], [1763, 2182], [1772, 2327], [280, 2421]], 0.93),
+        poly("1-Rc.5.000.00", [[949, 3154], [1986, 3043], [2002, 3187], [965, 3298]], 0.95),
+        poly("I Denosit", [[9, 3280], [723, 3209], [739, 3363], [25, 3434]], 0.78),
+        poly("Traneaction Successful", [[306, 3844], [1658, 3666], [1680, 3827], [328, 4005]], 0.94),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "seylan_bank"
+    assert r.amount == 5000.0
+    assert r.fields["TOTAL DEPOSIT"] == "5,000.00"
+    assert r.fields["Date & Time"] == "2026-12-14 13:40:00"
+    assert r.fields["CDM ID"] == "10900001"
+    assert r.fields["TRANSACTION NO"] == "202612141340887"
+    assert r.fields["ACC NO"] == "**********08001"
+    assert r.fields["NAME"] == "LAK ARTHA SERVICES (PVT) LT"
+    assert r.fields["TRANSACTION STATUS"] == "SUCCESSFUL"
+
+
+def test_sideways_seylan_rotation_handles_traneaction_successful_typo():
+    import cv2
+    from repayment_slip_ocr.main import _sideways_seylan_rotation
+
+    lines = [
+        _lr("SEYLAN", 120, 100, 180, 420),
+        _lr("CASH DEPOSIT", 220, 120, 270, 360),
+        _lr("Traneaction Successful", 820, 100, 880, 480),
+    ]
+    assert _sideways_seylan_rotation(lines, 1000) == cv2.ROTATE_90_CLOCKWISE
+
+
+def test_marx_payment_result_extracts_amount_wrapped_trid_and_method():
+    """Marx Payment Result 截图：提取 Amount、跨两行换行的 Marx TrId、Method 与 Status。"""
+    lines = [
+        _lr("Payment Result", 399, 156, 798, 206),
+        _lr("Payment Successful", 260, 631, 937, 696),
+        _lr("Your repayment of LKR 5,700.00 has been", 153, 749, 1047, 799),
+        _lr("Amount", 118, 1029, 297, 1077), _lr("LKR 5,700.00", 798, 1029, 1079, 1074),
+        _lr("CASA_7d55d6c6-c477-4b84-", 469, 1148, 1080, 1187, 0.99),
+        _lr("Marx TrId", 121, 1177, 327, 1222, 0.96),
+        _lr("969c-37349f163def", 662, 1208, 1079, 1245, 0.99),
+        _lr("Method", 118, 1322, 287, 1369), _lr("PAY_BY_BANK_ACCOUNT", 525, 1322, 1080, 1369),
+        _lr("Status", 118, 1472, 262, 1520), _lr("SUCCESS", 865, 1472, 1053, 1517),
+        _lr("Back to home", 432, 1709, 769, 1771),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "marx"
+    assert r.amount == 5700.0
+    assert r.fields["Amount"] == "LKR 5,700.00"
+    assert r.fields["Marx TrId"] == "CASA_7d55d6c6-c477-4b84-969c-37349f163def"
+    assert r.fields["Transaction Reference"] == "CASA_7d55d6c6-c477-4b84-969c-37349f163def"
+    assert r.fields["Method"] == "PAY_BY_BANK_ACCOUNT"
+    assert r.fields["Status"] == "SUCCESS"
+
+
+
 
 
 

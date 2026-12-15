@@ -1820,7 +1820,14 @@ def _sideways_seylan_rotation(lines: List[OcrLine], image_width: int) -> Optiona
             headers.append(x)
         elif label in {"cashdeposit", "datetime", "cdmid", "transactionno"}:
             headers.append(x)
-        elif "totaldeposit" in label or "transactionsuccessful" in label or "thankyou" in label:
+        elif (
+            "totaldeposit" in label
+            or "transactionsuccessful" in label
+            or "traneactionsuccessful" in label
+            or "thankyou" in label
+            or "denominations" in label
+            or "denosinations" in label
+        ):
             body.append(x)
     if not has_seylan or not headers or not body:
         return None

@@ -6531,6 +6531,161 @@ def test_marx_payment_result_extracts_amount_wrapped_trid_and_method():
     assert r.fields["Status"] == "SUCCESS"
 
 
+def test_seylan_clipped_otal_deposit_and_tilted_seq_atm():
+    """Seylan 凭条倾斜且 TOTAL DEPOSIT 左裁为 OTAL DEPOSIT 时，应保留 SEQ#/ATM 各自值并提取总额。"""
+    def poly(text, box, conf):
+        return OcrLine(text=text, confidence=conf, box=box)
+
+    lines = [
+        poly("SEYLAN BANK", [[944, 3484], [1626, 3503], [1622, 3635], [940, 3616]], 0.98),
+        poly("CASH DEPOSIT", [[962, 569], [1616, 569], [1616, 671], [962, 671]], 0.96),
+        poly("DATE/TIME", [[90, 737], [627, 780], [619, 882], [82, 839]], 0.95),
+        poly("15.12.2026", [[912, 814], [1467, 852], [1460, 954], [905, 916]], 0.98),
+        poly("20:08", [[1612, 850], [1908, 850], [1908, 956], [1612, 956]], 0.97),
+        poly("SEQ#", [[82, 839], [332, 861], [323, 958], [74, 937]], 0.83),
+        poly("170949", [[913, 907], [1243, 937], [1235, 1027], [905, 997]], 1.0),
+        poly("ATM", [[59, 929], [268, 941], [261, 1051], [53, 1039]], 0.98),
+        poly("CRMWLWIB", [[900, 996], [1361, 1035], [1354, 1128], [893, 1090]], 0.97),
+        poly("CRMLW13", [[894, 1001], [1361, 1030], [1355, 1119], [889, 1091]], 0.68),
+        poly("REF#", [[48, 1026], [319, 1044], [311, 1167], [40, 1149]], 0.99),
+        poly("R0000006727045", [[832, 1082], [1640, 1141], [1632, 1243], [825, 1184]], 0.98),
+        poly("ACC NO", [[2, 1580], [389, 1590], [386, 1709], [0, 1699]], 0.94),
+        poly("**********08001", [[817, 1605], [1706, 1642], [1702, 1744], [813, 1707]], 0.99),
+        poly("NAME", [[0, 1694], [263, 1706], [258, 1833], [0, 1822]], 0.90),
+        poly("LAK ARTHA SERVI", [[863, 1729], [1765, 1756], [1762, 1858], [860, 1831]], 0.96),
+        poly("OTAL DEPOSIT:", [[14, 2545], [853, 2559], [851, 2670], [12, 2656]], 0.94),
+        poly("Rs.", [[964, 2546], [1139, 2566], [1125, 2690], [950, 2670]], 1.0),
+        poly("500.00", [[1277, 2566], [1655, 2576], [1653, 2683], [1274, 2672]], 1.0),
+        poly("TRANSACT ION SUCCESSFUL", [[601, 2911], [1934, 2937], [1931, 3052], [599, 3025]], 0.95),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "seylan_bank"
+    assert r.fields["SEQ#"] == "170949"
+    assert r.fields["ATM"] == "CRMWLWIB"
+    assert r.fields["REF#"] == "R0000006727045"
+    assert r.amount == 500.0
+    assert r.fields["TOTAL DEPOSIT"] == "500.00"
+
+
+def test_sampath_clipped_tal_and_conflicting_qty_corroborates_total():
+    """Sampath 左裁为 TAL 且 LKR50000 丢小数点、QTY 存在 1000/0001 冲突时，按面额表一致行还原 500.00。"""
+    lines = [
+        _lr("Sampath Bank PLC", 457, 1143, 1098, 1247, 0.96),
+        _lr("DATE", 4, 1455, 182, 1536, 1.0), _lr("15-12-2026", 296, 1463, 695, 1536, 0.99),
+        _lr("ATM ID :", 842, 1446, 1169, 1532, 1.0), _lr("A0007141", 1286, 1419, 1620, 1529, 1.0),
+        _lr("TIME", 0, 1543, 188, 1649, 0.96), _lr("8:00PM", 397, 1552, 704, 1652, 0.93),
+        _lr("TRX ID", 847, 1549, 1173, 1638, 0.92), _lr("953501", 1358, 1526, 1623, 1627, 1.0),
+        _lr("TRANSACTION", 4, 1766, 457, 1852, 0.99), _lr("CARDLESS CASH DEPOSIT", 715, 1749, 1584, 1839, 1.0),
+        _lr("USTOUER NAME", 8, 1975, 517, 2048, 0.88), _lr("LAK ARTHA SERVICES (P", 707, 1962, 1584, 2048, 0.99),
+        _lr("ACCOUNT NUMBER", 8, 2082, 568, 2155, 0.92), _lr("000911004008", 712, 2078, 1207, 2150, 1.0),
+        _lr("JENOH", 0, 2185, 203, 2266, 0.75), _lr("OTY", 627, 2172, 775, 2274, 0.98), _lr("AMOUNT", 1330, 2176, 1592, 2266, 1.0),
+        _lr("500", 0, 2278, 157, 2381, 1.0), _lr("1000", 627, 2283, 805, 2377, 1.0), _lr("0001", 627, 2283, 805, 2377, 1.0), _lr("500", 1448, 2283, 1597, 2381, 1.0),
+        _lr("TAL", 0, 3294, 140, 3401, 0.98), _lr("LKR50000", 334, 3267, 793, 3384, 0.97),
+        _lr("ATUS", 0, 3413, 178, 3516, 0.99), _lr("SUCCESS", 333, 3386, 666, 3504, 0.98),
+        _lr("NO", 4, 3537, 140, 3639, 0.96), _lr("A000714120261215200002-03", 330, 3494, 1424, 3640, 0.98),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "sampath_bank"
+    assert r.amount == 500.0
+    assert r.fields["TOTAL"] == "500.00"
+    assert r.fields["CUSTOMER NAME"] == "LAK ARTHA SERVICES (P"
+
+
+def test_commercial_cdm_dim_carless_deposit_and_lak_artna():
+    """暗光/缺失银行头 Commercial CDM（CARLESS DEPISIT、OTES、LAK ARTNA、账号与 DEPOSIT AMOUNT 共存）不丢总额。"""
+    lines = [
+        _lr("TRACE", 13, 744, 304, 867, 0.92), _lr("8122", 620, 740, 820, 840, 0.95),
+        _lr("RASACTION", 16, 989, 623, 1132, 0.50), _lr("CARLESS DEPISIT", 854, 867, 1757, 1106, 0.65),
+        _lr("1001096962", 850, 1150, 1450, 1260, 0.88),
+        _lr("1001096", 850, 1150, 1250, 1260, 0.60),
+        _lr("NSTOMER NANE LAK ARTNA SERVICES", 3, 1258, 1865, 1577, 0.75),
+        _lr("QURCE OF FUNDS:UNKNOAN", 20, 2195, 1345, 2386, 0.89),
+        _lr("OTES", 2, 2599, 280, 2756, 0.99), _lr("VALUE", 475, 2560, 842, 2723, 0.99), _lr("AMOUNT", 1816, 2418, 2217, 2606, 0.96),
+        _lr("6", 234, 2834, 379, 2980, 0.84), _lr("LKR100.00", 353, 2772, 1268, 2965, 0.92), _lr("600.00", 1834, 2670, 2252, 2843, 0.98),
+        _lr("3", 254, 2959, 364, 3088, 0.99), _lr("LKR5.000.00", 484, 2900, 1264, 3080, 0.95), _lr("15.000.00", 1674, 2810, 2260, 2991, 0.97),
+        _lr("DEPOSIT AMOUNT", 19, 3177, 880, 3343, 0.94), _lr("LKR", 1119, 3134, 1350, 3283, 1.0), _lr("15.600.00", 1687, 3069, 2277, 3250, 0.99),
+        _lr("TRANSACTION STATUS : SUCCESSFUL", 176, 3351, 2032, 3581, 0.95),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "commercial_bank"
+    assert r.doc_type == "cash_deposit_slip"
+    assert r.amount == 15600.0
+    assert r.fields["DEPOSIT AMOUNT"] == "LKR 15,600.00"
+    assert r.fields["CUSTOMER NAME"] == "LAK ARTHA SERVICES"
+    assert r.fields["ACCOUNT NUMBER"] == "1001096962"
+    assert r.fields["TRACE"] == "8122"
+
+
+def test_cdb_self_without_self_logo_and_multiline_originator():
+    """CDB 回执未识出 Self 徽标且 Originator 第二行略上叠时，仍能完整识别 CDB 及多行发起人。"""
+    lines = [
+        _lr("CDB", 144, 450, 193, 470, 0.99),
+        _lr("Fund Transfer Confirmation", 75, 481, 560, 520, 1.0),
+        _lr("Originator", 179, 558, 291, 589, 1.0),
+        _lr("MATHARA ARACHCHIGE BUDDHIKA", 537, 558, 961, 586, 0.99),
+        _lr("GEHAN", 541, 577, 638, 615, 1.0),
+        _lr("Reference Number", 176, 611, 393, 648, 1.0), _lr("CEFT/2950963690140359", 536, 611, 831, 645, 1.0),
+        _lr("Transfer Date and Time", 173, 645, 438, 681, 1.0), _lr("2026-12-15 14:03:59", 539, 647, 770, 675, 1.0),
+        _lr("From Account", 179, 681, 335, 708, 1.0), _lr("***0101", 645, 671, 731, 712, 0.99),
+        _lr("To Account", 179, 714, 309, 742, 1.0), _lr("1001096962", 536, 708, 681, 742, 1.0),
+        _lr("Beneficiary Name", 176, 742, 372, 770, 1.0), _lr("Lak Artha Private Ltd", 539, 745, 773, 772, 0.98),
+        _lr("Beneficiary Bank Name", 173, 769, 439, 811, 0.99), _lr("Commercial Bank Of Ceylon PLC", 537, 772, 909, 808, 1.0),
+        _lr("Remarks", 176, 808, 283, 839, 1.0), _lr("SP9ZY4", 539, 808, 638, 839, 1.0),
+        _lr("Amount", 175, 836, 272, 876, 1.0), _lr("3,000.00 LKR", 537, 839, 695, 870, 1.0),
+        _lr("CEFT fee", 175, 897, 295, 943, 1.0), _lr("25.00 LKR", 534, 906, 663, 936, 1.0),
+        _lr("Status", 172, 930, 255, 970, 0.99), _lr("Transaction Success", 528, 933, 773, 970, 0.99),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "cdb"
+    assert r.fields["Originator"] == "MATHARA ARACHCHIGE BUDDHIKA GEHAN"
+    assert r.fields["To Account"] == "1001096962"
+    assert r.fields["Beneficiary Bank Name"] == "Commercial Bank Of Ceylon PLC"
+    assert r.amount == 3000.0
+    assert r.fee == 25.0
+
+
+def test_peoples_favourite_transfer_acknowledgement():
+    """People's Bank Favourite Transfer Step 3 of 3 ACKNOWLEDGEMENT 未滑到底部时仍应走 OTP 回执提取。"""
+    lines = [
+        _lr("PEOPLE'S", 528, 169, 839, 228, 0.99),
+        _lr("BANK", 519, 222, 689, 281, 1.0),
+        _lr("Favourite Transfer", 286, 336, 822, 392, 1.0),
+        _lr("Step 3 of 3", 283, 422, 574, 481, 1.0),
+        _lr("ACKNOWLEDGEMENT", 300, 558, 900, 614, 1.0),
+        _lr("Status", 54, 680, 203, 737, 1.0), _lr("Successful", 61, 753, 329, 803, 1.0),
+        _lr("Reference Number", 61, 850, 438, 897, 1.0), _lr("2612152549074772", 63, 922, 542, 970, 1.0),
+        _lr("From Account", 61, 1022, 355, 1070, 1.0),
+        _lr("LKR 022-2-002-6-0015644 WM CHANAKA", 61, 1089, 1050, 1136, 1.0),
+        _lr("UDAYA KUM", 61, 1150, 361, 1206, 1.0),
+        _lr("To Favourite", 63, 1258, 314, 1297, 1.0),
+        _lr("1001096962 LAK ARTHA SERVICES PVT LTD", 69, 1325, 1119, 1364, 0.98),
+        _lr("Payment Option", 61, 1425, 392, 1472, 1.0), _lr("LANKAPAY - ONLINE", 61, 1489, 557, 1536, 0.97),
+        _lr("Beneficiary Account Bank", 63, 1592, 571, 1631, 0.98), _lr("6056 - Commercial Bank PLC", 63, 1659, 750, 1706, 1.0),
+        _lr("Beneficiary Branch Name", 63, 1764, 571, 1803, 1.0), _lr("00000 - Head Office", 60, 1822, 531, 1875, 0.96),
+        _lr("Beneficiary Account Number", 61, 1928, 640, 1975, 0.99), _lr("1001096962", 66, 1995, 363, 2042, 1.0),
+        _lr("Beneficiary Name", 58, 2095, 421, 2145, 1.0), _lr("LAK ARTHA SERVICES PVT LTD", 61, 2164, 808, 2211, 1.0),
+        _lr("Email Address", 58, 2264, 358, 2311, 1.0),
+        _lr("MAKE ANOTHER TRANSFER", 265, 2406, 935, 2445, 1.0),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "peoples_bank"
+    assert r.status == "success"
+    assert r.fields["Status"] == "Successful"
+    assert r.fields["Reference Number"] == "2612152549074772"
+    assert r.fields["From Account"] == "LKR 022-2-002-6-0015644"
+    assert r.payer.name == "WM CHANAKA UDAYA KUM"
+    assert r.fields["Beneficiary Name"] == "LAK ARTHA SERVICES PVT LTD"
+    assert r.payee.name == "LAK ARTHA SERVICES PVT LTD"
+    assert r.payee.account == "1001096962"
+    assert r.payee.bank == "Commercial Bank PLC"
+
+
+
 
 
 

@@ -560,7 +560,12 @@ def _has_notes_value_table(lines) -> bool:
     texts = {" ".join(ln.text.lower().split()) for ln in lines}
     has_notes = any(_looks_like_notes_header(t) for t in texts)
     has_value = any("value" == t or t.startswith("value") for t in texts)
-    return has_notes and has_value
+    if has_notes and has_value:
+        return True
+    # Left-edge crop can clip "NOTES" to "OTES" when VALUE + AMOUNT headers are intact.
+    has_clipped_notes = any(t.strip(":.") == "otes" for t in texts)
+    has_amount = any(t.strip(":.") in {"amount", "anount"} for t in texts)
+    return has_clipped_notes and has_value and has_amount
 
 
 def _recover_cdm_deposit_amount_from_notes_band(lines) -> Optional[float]:
@@ -922,7 +927,7 @@ def _is_transaction_type(low: str) -> bool:
     这类行不是金额标签，其右侧/下方的值不属于金额，提取主金额时需跳过，
     避免把交易类型后面的无关文本（甚至收据外的噪点）误解析为金额。
     """
-    return any(k in low for k in ("cardless", "withdrawal", "transfer", "cheque", "cash "))
+    return any(k in low for k in ("cardless", "carless", "caroless", "withdrawal", "transfer", "cheque", "cash "))
 
 
 _KNOWN_LABEL_COMPACT = frozenset(
@@ -1339,7 +1344,14 @@ def _extract_amounts(lines) -> tuple[Optional[float], Optional[float], Optional[
                     total = _parse_money(side)
 
     ordered = _sorted_by_y(lines)
-    for i, ln in enumerate(ordered):
+    # In cash-deposit slips, prioritize explicit DEPOSIT AMOUNT rows over generic
+    # header lines that happen to contain "deposit" (e.g., "CARLESS DEPOSIT").
+    deposit_amt_rows = [
+        (i, ln) for i, ln in enumerate(ordered)
+        if "deposit amount" in ln.text.lower() or _norm_label(ln.text).startswith("depositamount")
+    ]
+    scan_order = deposit_amt_rows + [(i, ln) for i, ln in enumerate(ordered) if (i, ln) not in deposit_amt_rows]
+    for i, ln in scan_order:
         low = ln.text.lower()
         # "subtotal" 是本金（如 PayMaster），不是 total，不跳过
         is_subtotal = "subtotal" in low
@@ -1357,7 +1369,7 @@ def _extract_amounts(lines) -> tuple[Optional[float], Optional[float], Optional[
                 # 同行已带总额（DEPOSIT AMOUNT LKR 7,600.00）先解析；再旁侧同列几何
                 inline = _parse_money_skip_denom(ln.text)
                 near = _money_near_label_right(ordered, ln, max_dy=400.0)
-                cands = [v for v in (inline, near) if v is not None and v >= 100]
+                cands = [v for v in (inline, near) if v is not None and 100 <= v < 50_000_000]
                 if cands:
                     den = [v for v in cands if v in _COMMON_DENOMS]
                     non = [v for v in cands if v not in _COMMON_DENOMS]
@@ -1367,7 +1379,7 @@ def _extract_amounts(lines) -> tuple[Optional[float], Optional[float], Optional[
                         and (not den or max(non) > max(den) + 0.01)
                     ):
                         amount = max(non)
-                    elif inline is not None:
+                    elif inline is not None and inline < 50_000_000:
                         amount = inline
                     else:
                         amount = near
@@ -1376,8 +1388,8 @@ def _extract_amounts(lines) -> tuple[Optional[float], Optional[float], Optional[
                 continue
             amount = _parse_money_skip_denom(ln.text)
             # OCR 常把标签读坏产生小整数噪声（如 "JF11jS11 AMOUNT" → 11），
-            # 含 amount/deposit 的行解析出 < 100 的纯整数通常是噪声，跳过
-            if amount is not None and amount < 100 and amount == int(amount):
+            # 含 amount/deposit 的行解析出 < 100 的纯整数通常是噪声，跳过；>= 50M 多为账号
+            if amount is not None and ((amount < 100 and amount == int(amount)) or amount >= 50_000_000):
                 amount = None
             if amount is None:
                 # 交易类型描述行（如 "CARDLESS DEPOSIT"）不是金额标签，
@@ -1387,13 +1399,13 @@ def _extract_amounts(lines) -> tuple[Optional[float], Optional[float], Optional[
                 side = _value_to_right(i, ordered, ln)
                 if side and not _is_denomination_label_line(side):
                     amount = _parse_money(side)
-                    if amount is not None and amount < 100 and amount == int(amount):
+                    if amount is not None and ((amount < 100 and amount == int(amount)) or amount >= 50_000_000):
                         amount = None
             if amount is None:
                 side = _right_column_value(i, ordered, ln)
                 if side and not _is_denomination_label_line(side):
                     amount = _parse_money(side)
-                    if amount is not None and amount < 100 and amount == int(amount):
+                    if amount is not None and ((amount < 100 and amount == int(amount)) or amount >= 50_000_000):
                         amount = None
             if amount is not None:
                 break
@@ -2396,7 +2408,7 @@ _PEOPLES_OTP_MARKERS = (
 
 
 def _is_peoples_otp(lines) -> bool:
-    """People's Bank "One Time Transfer" 确认回执（ACKNOWLEDGEMENT），标签在上、值在下。
+    """People's Bank "One Time Transfer" / "Favourite Transfer" 确认回执（ACKNOWLEDGEMENT），标签在上、值在下。
 
     有两版：带 Transfer Amount/Debit 的金额确认页，以及带 Status/Reference Number
     的成功回执页。后者 OCR 常把 Beneficiary Mobile Number 读坏，不能只靠它判定。
@@ -2406,7 +2418,7 @@ def _is_peoples_otp(lines) -> bool:
         return False
     if any(m in full for m in ("transfer description", "debit amount", "beneficiary mobile number")):
         return True
-    return "one time transfer" in full and any(
+    return any(t in full for t in ("one time transfer", "favourite transfer", "favorite transfer")) and any(
         m in full
         for m in ("reference number", "beneficiary account number", "payment option", "from account")
     )
@@ -2445,10 +2457,10 @@ def _looks_like_lak_artha_name(name: str) -> bool:
     compact = re.sub(r"[^a-z]", "", low)
     if "lakartha" in compact or "lak artha" in low or "lak-artha" in low:
         return True
-    # 首字母 L↔K/I 混淆
-    if re.match(r"^[ikl]akartha", compact):
+    # 首字母 L↔K/I 混淆；H↔N 混淆（LAK ARTNA）
+    if re.match(r"^[ikl]akart[hn]a", compact):
         return True
-    if compact in {"lakatha", "lakarth", "kakarth", "lakarthaservices", "kakarthapvt"}:
+    if compact in {"lakatha", "lakarth", "kakarth", "lakarthaservices", "lakartnaservices", "kakarthapvt"}:
         return True
     return False
 
@@ -2540,14 +2552,25 @@ def _is_cash_deposit(lines) -> bool:
     if len(headers) >= 4 and "deposit" in full:
         return True
     # 折痕/反光漏读标题与中间段：NOTES/VALUE/AMOUNT + DATE/TIME/TRACE 仍可判定
+    norms = {_norm_label(ln.text) for ln in lines}
     if _has_notes_value_table(lines):
-        norms = {_norm_label(ln.text) for ln in lines}
         # HOTES→NOTES 归一
         if any(_looks_like_notes_header(ln.text) for ln in lines):
             norms.add("notes")
         head = norms & {"date", "time", "trace", "terminalid"}
         if len(head) >= 2 and ("trace" in head or "terminalid" in head):
             return True
+    # 竖拍暗光 CDM：DEPOSIT AMOUNT + (TRACE 或 SOURCE OF FUNDS 或 NOTES/VALUE/AMOUNT 表)
+    if (
+        "depositamount" in norms
+        and not any(b in full for b in ("sampath", "seylan", "total deposit"))
+        and (
+            "trace" in norms
+            or _has_notes_value_table(lines)
+            or any("sourceoffunds" in n or "ourceoffunds" in n for n in norms)
+        )
+    ):
+        return True
     return False
 
 
@@ -3463,6 +3486,8 @@ _PEOPLES_OTP_LABELS = (
     "Status",
     "Reference Number",
     "From Account",
+    "To Favourite",
+    "To Favorite",
     "Payment Option",
     "Beneficiary Account Bank",
     "Beneficiary Branch Name",
@@ -4426,7 +4451,7 @@ def _recover_cdm_customer_name(lines) -> Optional[str]:
         if y1 is not None and cy > y1 + 20:
             continue
         compact = re.sub(r"[^a-z]", "", ln.text.lower())
-        if "lakartha" in compact:
+        if "lakartha" in compact or "lakartna" in compact:
             return "LAK ARTHA SERVICES" if "service" in compact else _clean(ln.text)
     for ln in ordered:
         cy = _line_center_y(ln.box)
@@ -4778,6 +4803,7 @@ def _looks_like_cdm_notes_row_amount(amount: float, lines) -> bool:
     notes_headers = [
         ln for ln in lines
         if _looks_like_notes_header(ln.text.strip().lower().rstrip(":."))
+        or ln.text.strip().lower().rstrip(":.") in {"otes", "value"}
     ]
     table_header_y = min(_line_center_y(ln.box) for ln in notes_headers) if notes_headers else None
     notes_x_min = None
@@ -4806,6 +4832,8 @@ def _looks_like_cdm_notes_row_amount(amount: float, lines) -> bool:
         if val is None or val < 100 or val >= 50_000_000:
             continue
         has_dec = bool(re.search(r"[.,]\s*\d{2}\s*$", t))
+        if not has_dec and re.fullmatch(r"\d{7,}", t):
+            continue
         conf = float(getattr(ln, "confidence", 0.0) or 0.0)
         money_cands.append((y, val, has_dec, conf))
     # 同行多个 OCR 变体优先带小数格式，避免丢小数点放大 100 倍的 500000 误判总额为行小计
@@ -5583,8 +5611,7 @@ def _is_cdb_self_receipt(lines) -> bool:
     full = " ".join(line.text.lower() for line in lines)
     labels = {_norm_label(line.text) for line in lines}
     return (
-        "self" in labels
-        and any(re.search(r"(?i)\bcdb\b", line.text) for line in lines)
+        any(re.search(r"(?i)\bcdb\b", line.text) for line in lines)
         and "fund transfer confirmation" in full
         and {"originator", "referencenumber", "ceftfee", "toaccount"}.issubset(labels)
     )
@@ -5636,13 +5663,16 @@ def _extract_cdb_self_receipt(lines, include_lines: bool) -> RepaymentResult:
                 else:
                     valid = bool(re.fullmatch(r"[A-Za-z0-9 ._/-]{2,}", value))
                 if valid:
-                    candidates.append(line)
+                    anchor_cy = (top + bottom) / 2.0
+                    anchor_h = max(bottom - top, 1.0)
+                    dy_ratio = abs(_line_center_y(line.box) - anchor_cy) / anchor_h
+                    candidates.append((dy_ratio > 0.5, -line.confidence, dy_ratio, line))
         if candidates:
-            best = max(candidates, key=lambda line: line.confidence)
+            best = min(candidates, key=lambda item: item[:3])[3]
             # Use the recognized 'Ceylon' spelling when another OCR variant
             # of the same line confuses l and t.
             if label == "Beneficiary Bank Name" and "ceyton" in best.text.lower():
-                alternatives = [line for line in candidates if "ceylon" in line.text.lower()]
+                alternatives = [item[3] for item in candidates if "ceylon" in item[3].text.lower()]
                 if alternatives:
                     best = max(alternatives, key=lambda line: line.confidence)
             chosen[label] = best
@@ -5651,20 +5681,26 @@ def _extract_cdb_self_receipt(lines, include_lines: bool) -> RepaymentResult:
     origin = chosen.get("Originator")
     reference = chosen.get("Reference Number")
     if origin is not None and reference is not None:
+        origin_anchors = [line for line in lines if _norm_label(line.text) == "originator"]
+        origin_top = min((min(p[1] for p in line.box) for line in origin_anchors), default=min(p[1] for p in origin.box))
         existing = {fields["Originator"].casefold()}
-        continuation = []
+        prefix_parts = []
+        suffix_parts = []
         for line in _sorted_by_y(lines):
             value = line.text.strip()
             y = _line_center_y(line.box)
-            if not (_line_center_y(origin.box) + 5 < y < _line_center_y(reference.box) - 5):
+            if not (origin_top - 5 <= y < _line_center_y(reference.box) - 5):
                 continue
             if abs(min(p[0] for p in line.box) - value_x) > 180:
                 continue
             if re.fullmatch(r"[A-Za-z][A-Za-z .&'()\-]{2,}", value) and value.casefold() not in existing:
                 existing.add(value.casefold())
-                continuation.append(value)
-        if continuation:
-            fields["Originator"] += " " + " ".join(continuation)
+                if y < _line_center_y(origin.box):
+                    prefix_parts.append(value)
+                else:
+                    suffix_parts.append(value)
+        if prefix_parts or suffix_parts:
+            fields["Originator"] = " ".join([*prefix_parts, fields["Originator"], *suffix_parts])
 
     for key in ("Amount", "Service fee", "CEFT fee"):
         if key in fields:
@@ -6338,7 +6374,7 @@ def _is_seylan_cash_deposit(lines) -> bool:
         "totaldeposit" in norms
         or bool(re.search(r"\btotal\s+de[bpn]osit\b", text))
         or any(
-            re.fullmatch(r"(?:total|[il1|])?de[bpn]osit", _norm_label(ln.text))
+            re.fullmatch(r"(?:t?otal|tal|[il1|])?de[bpn]osit", _norm_label(ln.text))
             for ln in lines
         ),
         bool(re.search(r"\bde[mn]o[ms]?inations?\b", text)),
@@ -6398,11 +6434,17 @@ def _extract_cdm_cash_deposit_receipt(lines, bank: str, include_lines: bool) -> 
     def right_values(label_variants, pattern, *, prefer_confidence: bool = False, strip_prefix: str = "", sibling_labels=(), norm_targets_override=None):
         norm_targets = norm_targets_override if norm_targets_override is not None else {_norm_label(lbl) for lbl in label_variants}
         sibling_norms = {_norm_label(lbl) for lbl in sibling_labels} - norm_targets
-        sibling_anchors = [
-            (_line_center_x(line.box), _line_center_y(line.box))
-            for line in lines
-            if _norm_label(line.text) in sibling_norms
-        ]
+        sibling_anchors = []
+        for line in lines:
+            if _norm_label(line.text) not in sibling_norms:
+                continue
+            sdx = line.box[1][0] - line.box[0][0]
+            sslope = (
+                max(-0.2, min(0.2, (line.box[1][1] - line.box[0][1]) / sdx))
+                if abs(sdx) > 40
+                else 0.0
+            )
+            sibling_anchors.append((_line_center_x(line.box), _line_center_y(line.box), sslope))
         matches = []
         for anchor in lines:
             if _norm_label(anchor.text) not in norm_targets:
@@ -6421,13 +6463,18 @@ def _extract_cdm_cash_deposit_receipt(lines, bank: str, include_lines: bool) -> 
             for line in lines:
                 if line is anchor:
                     continue
-                if _line_center_x(line.box) <= anchor_cx or min(point[0] for point in line.box) < max(left + (right - left) * 0.5, right - max(25.0, height * 0.4)):
+                line_cx = _line_center_x(line.box)
+                if line_cx <= anchor_cx or min(point[0] for point in line.box) < max(left + (right - left) * 0.5, right - max(25.0, height * 0.4)):
                     continue
                 line_cy = _line_center_y(line.box)
-                expected_y = center_y + anchor_slope * (_line_center_x(line.box) - anchor_cx)
+                expected_y = center_y + anchor_slope * (line_cx - anchor_cx)
                 dy = min(abs(line_cy - center_y), abs(line_cy - expected_y))
                 # Do not steal a value that sits vertically closer to a neighboring left-column label.
-                if any(abs(line_cy - sy) + 2.0 < abs(line_cy - center_y) for sx, sy in sibling_anchors if sx < _line_center_x(line.box)):
+                if any(
+                    min(abs(line_cy - sy), abs(line_cy - (sy + sslope * (line_cx - sx)))) + 2.0 < dy
+                    for sx, sy, sslope in sibling_anchors
+                    if sx < line_cx
+                ):
                     continue
                 cleaned = line.text.strip().lstrip(":： ").strip()
                 if strip_prefix:
@@ -6453,7 +6500,7 @@ def _extract_cdm_cash_deposit_receipt(lines, bank: str, include_lines: bool) -> 
             fields.pop("SEQ#", None)
 
         atms = [
-            v for v in right_values(["ATM"], r"[A-Z0-9]{4,16}", sibling_labels=seylan_hdr_labels)
+            v for v in right_values(["ATM"], r"[A-Z0-9]{4,16}", prefer_confidence=True, sibling_labels=seylan_hdr_labels)
             if not _looks_like_label_text(v) and _norm_label(v) not in {"atm", "ref", "seq", "datetime"}
         ]
         if atms:
@@ -6651,7 +6698,7 @@ def _extract_cdm_cash_deposit_receipt(lines, bank: str, include_lines: bool) -> 
         clipped_total_norms = {
             _norm_label(line.text)
             for line in lines
-            if re.fullmatch(r"(?:total|[il1|])?de[bpn]osit", _norm_label(line.text))
+            if re.fullmatch(r"(?:t?otal|tal|[il1|])?de[bpn]osit", _norm_label(line.text))
         }
         if clipped_total_norms:
             totals = right_values(
@@ -7078,8 +7125,10 @@ def _sampath_total_value(lines) -> Optional[str]:
         if norm_inline:
             has_fmt = bool(re.search(r"(?i)lkr|rs\.?|[.,]\d{2}", norm_inline))
             candidates.append((0 if has_fmt else 1, 0.0, 0.0, -anchor.confidence, norm_inline))
-        if _norm_label(anchor.text) != "total":
+        norm_anchor = _norm_label(anchor.text)
+        if norm_anchor not in {"total", "otal", "tal"}:
             continue
+        is_clipped = norm_anchor != "total"
         right = max(point[0] for point in anchor.box)
         anchor_cx = _line_center_x(anchor.box)
         height = max(point[1] for point in anchor.box) - min(point[1] for point in anchor.box)
@@ -7095,7 +7144,8 @@ def _sampath_total_value(lines) -> Optional[str]:
             dy = abs(_line_center_y(line.box) - _line_center_y(anchor.box))
             if dy <= max(height, 0.12 * dx):
                 has_fmt = bool(re.search(r"(?i)lkr|rs\.?|[.,]\d{2}", norm_line))
-                candidates.append((0 if has_fmt else 1, dy / max(height, 1), dx / 1000.0, -line.confidence, norm_line))
+                tier = (2 if is_clipped else 0) + (0 if has_fmt else 1)
+                candidates.append((tier, dy / max(height, 1), dx / 1000.0, -line.confidence, norm_line))
     return min(candidates)[4] if candidates else None
 
 
@@ -7139,7 +7189,7 @@ def _sampath_consistent_table_sum(lines) -> Optional[float]:
     headers = {}
     for line in lines:
         norm = _norm_label(line.text)
-        if norm in {"denom", "denon"}:
+        if norm in {"denom", "denon", "enom", "enoh", "jenoh", "xenon"}:
             headers.setdefault("denom", line)
         elif norm in {"qty", "oty", "count"}:
             headers.setdefault("qty", line)
@@ -7152,7 +7202,7 @@ def _sampath_consistent_table_sum(lines) -> Optional[float]:
         return None
     header_y = max(_line_center_y(line.box) for line in headers.values())
     end_y = min((_line_center_y(line.box) for line in lines
-                 if _norm_label(line.text) in {"remark", "total"}
+                 if _norm_label(line.text) in {"remark", "mark", "total", "otal", "tal"}
                  and _line_center_y(line.box) > header_y), default=float("inf"))
     numeric = [line for line in lines if header_y < _line_center_y(line.box) < end_y
                and re.fullmatch(r"[\d,. ]+", line.text.strip())]
@@ -7169,12 +7219,24 @@ def _sampath_consistent_table_sum(lines) -> Optional[float]:
         amounts = [line for line in row if _line_center_x(line.box) >= (xs[1] + xs[2]) / 2]
         if not qty or not amounts:
             return None
-        quantity = _parse_money(min(qty, key=lambda line: (abs(_line_center_y(line.box) - y), -line.confidence)).text)
-        printed = _parse_money(min(amounts, key=lambda line: (abs(_line_center_y(line.box) - y), -line.confidence)).text)
-        expected = _parse_money(denom.text) * (quantity or 0)
-        if not quantity or quantity != int(quantity) or printed != expected:
+        denom_val = _parse_money(denom.text)
+        qty_sorted = sorted(qty, key=lambda line: (abs(_line_center_y(line.box) - y), -line.confidence))
+        amt_sorted = sorted(amounts, key=lambda line: (abs(_line_center_y(line.box) - y), -line.confidence))
+        matched_expected = None
+        for q_line in qty_sorted:
+            q_val = _parse_money(q_line.text)
+            if not q_val or q_val != int(q_val):
+                continue
+            for a_line in amt_sorted:
+                p_val = _parse_money(a_line.text)
+                if p_val is not None and p_val == denom_val * q_val:
+                    matched_expected = p_val
+                    break
+            if matched_expected is not None:
+                break
+        if matched_expected is None:
             return None
-        rows.append((y, expected))
+        rows.append((y, matched_expected))
     return sum(value for _, value in rows) if rows else None
 
 
@@ -7186,8 +7248,8 @@ def _sampath_recover_corroborated_total(lines, total_text: str) -> Optional[floa
         parsed_total < 20 and not re.fullmatch(r"\d{1,3}[.,]\d{3}00", compact)
     ):
         return _sampath_consistent_table_sum(lines)
-    # 丢小数点（如 "LKR200000" 实为 2,000.00）：仅当与完整面额表加总一致时还原
-    if re.fullmatch(r"\d{4,}00", compact):
+    # 丢小数点（如 "LKR200000" 实为 2,000.00、"LKR50000" 实为 500.00）：仅当与完整面额表加总一致时还原
+    if re.fullmatch(r"\d{3,}00", compact):
         candidate = float(int(compact[:-2]))
         table_sum = _sampath_consistent_table_sum(lines)
         if table_sum is not None and abs(table_sum - candidate) <= 0.01:
@@ -7350,7 +7412,7 @@ def _extract_sampath_cash_deposit(lines, include_lines: bool) -> RepaymentResult
                 val = m_inline.group(1).strip()
                 if _looks_like_lak_artha_name(val):
                     name_cands.append((anchor.confidence, val))
-            if not re.search(r"(?i)(?:(?:cust|cast)[o0w].*|(?:st|t)[o0w]m[eo]r\s*)n[am][mn][es]", anchor.text):
+            if not re.search(r"(?i)(?:(?:c?[ua]st|j?ust)[o0w][uwm]?[eo]r\s*|(?:st|t)[o0w][uwm]?[eo]r\s*)n[am][mn][es]", anchor.text):
                 continue
             top, bottom = min(p[1] for p in anchor.box), max(p[1] for p in anchor.box)
             right = max(p[0] for p in anchor.box)
@@ -9112,9 +9174,12 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
     elif _is_peoples_otp(lines):
         fields = _build_label_fields(lines, _PEOPLES_OTP_LABELS)
         from_account = fields.get("From Account", "")
-        account_match = re.match(r"(?i)^\s*(LKR\s*)?(\d+(?:-\d+){2,})(?:\s*.*)?$", from_account)
+        account_match = re.match(r"(?i)^\s*(LKR\s*)?(\d+(?:-\d+){2,})(?:\s+(.*))?$", from_account)
         if account_match:
             fields["From Account"] = f"{'LKR ' if account_match.group(1) else ''}{account_match.group(2)}"
+            inline_name = (account_match.group(3) or "").strip()
+            if not re.fullmatch(r"[A-Za-z][A-Za-z .'-]{2,}", inline_name) or _looks_like_label_text(inline_name):
+                inline_name = ""
             # The next OCR line belongs to the payer, not the account number.
             for line in _sorted_by_y(lines):
                 if account_match.group(2) not in line.text:
@@ -9124,8 +9189,12 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
                              if boundary + 2 < _line_center_y(other.box) <= boundary + 150
                              and re.fullmatch(r"[A-Za-z][A-Za-z .'-]{4,}", other.text.strip())
                              and not _looks_like_label_text(other.text)]
-                if following:
+                if inline_name and following:
+                    payer.name = f"{inline_name} {following[0].text.strip()}"
+                elif following:
                     payer.name = following[0].text.strip()
+                elif inline_name:
+                    payer.name = inline_name
                 break
         # 结构化付款/收款方：OTP 页无 Pay from/to 分区，从扁平字段回填
         if not payee.account and fields.get("Beneficiary Account Number"):

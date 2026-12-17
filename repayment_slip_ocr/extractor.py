@@ -367,6 +367,21 @@ def _merge_x_adjacent_fragments(lines, seed_line, wanted_norms: set) -> str:
     return " ".join(out)
 
 
+def _boxes_overlap_same_row(box_a, box_b) -> bool:
+    """判断两个 OCR 框是否指向同一行文本（高重合度的多变体重复检测）。"""
+    ax0, ax1 = min(p[0] for p in box_a), max(p[0] for p in box_a)
+    ay0, ay1 = min(p[1] for p in box_a), max(p[1] for p in box_a)
+    bx0, bx1 = min(p[0] for p in box_b), max(p[0] for p in box_b)
+    by0, by1 = min(p[1] for p in box_b), max(p[1] for p in box_b)
+    min_w = min(ax1 - ax0, bx1 - bx0)
+    min_h = min(ay1 - ay0, by1 - by0)
+    if min_w <= 0 or min_h <= 0:
+        return False
+    inter_x = max(0.0, min(ax1, bx1) - max(ax0, bx0))
+    inter_y = max(0.0, min(ay1, by1) - max(ay0, by0))
+    return (inter_x / min_w) >= 0.5 and (inter_y / min_h) >= 0.5
+
+
 def _value_below(idx: int, lines, label_line) -> Optional[str]:
     """取标签正下方最近的值行。
 
@@ -375,6 +390,7 @@ def _value_below(idx: int, lines, label_line) -> Optional[str]:
     打分优先更近的下一行（dy），再比水平对齐（dx）：TRACE 的值常印在 TIME
     列正下方，若先比 dx 会越过本列的 HH:MM 误取 TRACE 号。
     竖排高标签以底边起算 dy，否则标签自身高度会把正下方值挤出 160px 窗口。
+    同一位置多变体重复框（X/Y 高重合）优先取置信度更高者，避免 1–2px 抖动选中噪点尾字符。
     """
     tall = _is_tall_box(label_line.box)
     label_bottom = max(p[1] for p in label_line.box)
@@ -407,8 +423,13 @@ def _value_below(idx: int, lines, label_line) -> Optional[str]:
         if dx >= 140:
             continue
         score = (dy, dx)
-        if best is None or score < best[0]:
-            best = (score, text)
+        if best is None:
+            best = (score, text, other.box, other.confidence)
+        elif _boxes_overlap_same_row(best[2], other.box):
+            if other.confidence > best[3]:
+                best = (min(best[0], score), text, other.box, other.confidence)
+        elif score < best[0]:
+            best = (score, text, other.box, other.confidence)
     return best[1] if best else None
 
 
@@ -9098,7 +9119,23 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
 
     success = bool(amount is not None or payee.account is not None or payee.name is not None)
     # App 还款发起页/上传截图页不是交易凭证，强制 success=false
-    if doc_type == "unknown" and _is_app_loan_page(full_text):
+    # 泰米尔/僧伽罗语版 LakCash 还款页不含英文标签，但存在 LakCash 品牌且无任何银行/交易凭证特征
+    has_any_ref = any(
+        getattr(references, attr)
+        for attr in (
+            "transaction_id",
+            "txn_ref",
+            "retrieval_ref",
+            "bank_reference_number",
+            "e_receipt_reference",
+            "my_ref",
+            "receiver_ref",
+        )
+    )
+    if doc_type == "unknown" and (
+        _is_app_loan_page(full_text)
+        or (bank is None and status is None and "lakcash" in full_text.lower() and not has_any_ref)
+    ):
         success = False
         warnings.append("上传图片不是银行交易凭证，请上传银行还款截图")
 

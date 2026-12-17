@@ -6685,6 +6685,62 @@ def test_peoples_favourite_transfer_acknowledgement():
     assert r.payee.bank == "Commercial Bank PLC"
 
 
+def test_peoples_favourite_transfer_prefers_higher_confidence_overlapping_value():
+    """同框多变体重复检测中 1–2px 抖动不应让低置信噪点（如 ONLINEI）压过干净读数。"""
+    lines = [
+        _lr("PEOPLE'S", 528, 169, 839, 228, 0.99),
+        _lr("BANK", 519, 222, 689, 281, 1.0),
+        _lr("Favourite Transfer", 286, 336, 822, 392, 1.0),
+        _lr("Step 3 of 3", 283, 422, 574, 481, 1.0),
+        _lr("ACKNOWLEDGEMENT", 300, 558, 900, 614, 1.0),
+        _lr("Status", 54, 680, 203, 737, 1.0), _lr("Successful", 61, 753, 329, 803, 1.0),
+        _lr("Reference Number", 61, 853, 444, 900, 1.0), _lr("2612162565042868", 63, 922, 542, 970, 1.0),
+        _lr("Payment Option", 61, 1425, 392, 1472, 1.0),
+        _lr("LANKAPAY - ONLINEI", 61, 1486, 554, 1534, 0.8887),
+        _lr("LANKAPAY - ONLINE", 61, 1489, 557, 1536, 0.9737),
+        _lr("Beneficiary Account Number", 61, 1928, 640, 1975, 0.99), _lr("1001096962", 66, 1995, 363, 2042, 1.0),
+        _lr("Beneficiary Name", 58, 2095, 421, 2145, 1.0), _lr("LAK ARTHA SERVICES PVT LTD", 61, 2164, 808, 2211, 1.0),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.fields["Payment Option"] == "LANKAPAY - ONLINE"
+
+
+def test_lakcash_tamil_repayment_page_rejected_as_non_receipt():
+    """泰米尔语版 LakCash App 待还款页不含英文提示词，但无银行交易特征时应拒识为非凭证。"""
+    lines = [
+        _lr("La LakCash", 50, 90, 420, 160, 0.97),
+        _lr("LKR 4,000.00", 107, 723, 666, 791, 0.997),
+        _lr("17-12-2026", 107, 840, 759, 877, 0.931),
+        _lr("LKR 0.00", 848, 1180, 1080, 1220, 0.991),
+        _lr("LakCash-6 snLLGb 56556h5 bG", 185, 1660, 992, 1702, 0.746),
+        _lr("Commercial Bank", 109, 2019, 453, 2064, 0.999),
+        _lr("Lak Artha (Pvt) Ltd", 112, 2121, 937, 2166, 0.82),
+        _lr("1001096962", 112, 2243, 418, 2292, 1.0),
+    ]
+    r = extract(lines)
+    assert r.doc_type == "unknown"
+    assert r.success is False
+    assert any("不是银行交易凭证" in w for w in r.warnings)
+
+
+def test_real_bank_receipt_with_lakcash_remark_still_succeeds():
+    """真实银行转账回执若备注写了 LakCash，因具备银行与交易特征不应被误拒。"""
+    lines = [
+        _lr("PEOPLE'S BANK", 300, 100, 700, 150, 0.99),
+        _lr("ACKNOWLEDGEMENT", 300, 200, 700, 240, 0.99),
+        _lr("Status", 60, 300, 200, 330, 0.99), _lr("Successful", 60, 350, 260, 385, 0.99),
+        _lr("Reference Number", 60, 420, 360, 450, 0.99), _lr("2612162565042868", 60, 470, 420, 505, 0.99),
+        _lr("Beneficiary Account Number", 60, 540, 480, 570, 0.99), _lr("1001096962", 60, 590, 300, 625, 0.99),
+        _lr("Transfer Amount", 60, 660, 360, 690, 0.99), _lr("LKR 4,000.00", 60, 710, 320, 745, 0.99),
+        _lr("Transfer Description", 60, 780, 400, 810, 0.99), _lr("LakCash", 60, 830, 240, 865, 0.99),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "peoples_bank"
+    assert r.fields["Remarks"] == "LakCash"
+
+
 
 
 

@@ -6461,6 +6461,35 @@ def test_nsb_pay_glued_beneficiary_name_and_no_back_button_leak():
     assert r.fields["Date & Time"] == "2026-12-11 13:54:00"
 
 
+def test_centered_fund_transfer_receipt_multiline_txn_ref_and_receiver_ref():
+    """居中卡片式 Fund Transfer Receipt：Txn Ref 换行在下一行、且含 Receiver Ref 时应全部提取。"""
+    lines = [
+        _lr("Fund Transfer Receipt", 120, 100, 380, 140),
+        _lr("LKR 500.00", 160, 180, 340, 220),
+        _lr("Dec 22, 2026 12:06 PM", 160, 260, 340, 290),
+        _lr("From", 220, 360, 280, 390),
+        _lr("Wijesooriya Mudiyanselage", 100, 410, 400, 440),
+        _lr("Pubudu Jayasanka Wijesooriya", 90, 445, 410, 475),
+        _lr("********1986", 190, 490, 310, 515),
+        _lr("To", 230, 540, 270, 565),
+        _lr("Lak Cash", 200, 585, 300, 615),
+        _lr("1001096962", 195, 625, 305, 650),
+        _lr("COMMERCIAL BANK", 165, 665, 335, 690),
+        _lr("Txn Ref:", 210, 740, 290, 765),
+        _lr("SYMF202612221206227985606", 115, 770, 385, 795),
+        _lr("Receiver Ref: Payment", 155, 805, 345, 830),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.amount == 500.0
+    assert r.fields["Txn Ref"] == "SYMF202612221206227985606"
+    assert r.fields["Payment Reference"] == "SYMF202612221206227985606"
+    assert r.fields["Transaction Reference"] == "SYMF202612221206227985606"
+    assert r.fields["Receiver Ref"] == "Payment"
+    assert r.fields["Remarks"] == "Payment"
+
+
+
 def test_seylan_cash_deposit_clipped_left_edge_tilted_and_rc_total():
     """Seylan CDM 凭条左缘裁切（E/TIME、SACTION NO、NO***、I Denosit）且倾斜、Rs 误读为 Rc 时应完整提取。"""
     def poly(text, box, conf):

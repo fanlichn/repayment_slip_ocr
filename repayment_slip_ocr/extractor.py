@@ -8510,7 +8510,7 @@ def _extract_receipt_details_transfer(lines, include_lines: bool) -> RepaymentRe
     for txt in benef_lines:
         if re.fullmatch(r"\d{8,16}", txt.replace(" ", "")):
             payee_acct = txt.replace(" ", "")
-        elif re.search(r"(?i)\b(bank|plc|finance|leasing)\b", txt):
+        elif re.search(r"(?i)(?:bank|plc|finance|leasing)\b", txt):
             payee_bank = txt
         else:
             payee_name_parts.append(txt)
@@ -8621,7 +8621,7 @@ def _extract_centered_fund_transfer_receipt(lines, include_lines: bool) -> Repay
     for txt in _band_texts(to_y, ref_y):
         if re.fullmatch(r"\d{8,16}", txt.replace(" ", "")):
             payee_acct = txt.replace(" ", "")
-        elif re.search(r"(?i)\b(bank|plc|finance|leasing)\b", txt):
+        elif re.search(r"(?i)(?:bank|plc|finance|leasing)\b", txt):
             payee_bank = txt
         else:
             payee_parts.append(txt)
@@ -8637,13 +8637,52 @@ def _extract_centered_fund_transfer_receipt(lines, include_lines: bool) -> Repay
         fields["Beneficiary Bank"] = payee_bank
 
     ref = None
-    for ln in ordered:
+    for i, ln in enumerate(ordered):
         m = re.search(r"(?i)txn\s*ref\s*[:：]\s*([A-Za-z0-9/_-]+)", ln.text)
         if m:
             ref = m.group(1)
-            fields["Payment Reference"] = ref
-            fields["Transaction Reference"] = ref
             break
+        if re.fullmatch(r"(?i)txn\s*ref\s*[:：]?", ln.text.strip()):
+            label_y = _line_center_y(ln.box)
+            for nxt in ordered[i + 1:]:
+                dy = _line_center_y(nxt.box) - label_y
+                if dy < 8:
+                    continue
+                if dy > 140:
+                    break
+                cand = nxt.text.strip()
+                if re.fullmatch(r"[A-Za-z0-9/_-]{6,}", cand) and not re.search(r"(?i)receiver|ref", cand):
+                    ref = cand
+                    break
+            if ref:
+                break
+    if ref:
+        fields["Txn Ref"] = ref
+        fields["Payment Reference"] = ref
+        fields["Transaction Reference"] = ref
+
+    remarks = None
+    for i, ln in enumerate(ordered):
+        m = re.search(r"(?i)receiver\s*ref\s*[:：]\s*(.+)$", ln.text)
+        if m and m.group(1).strip():
+            remarks = m.group(1).strip()
+            break
+        if re.fullmatch(r"(?i)receiver\s*ref\s*[:：]?", ln.text.strip()):
+            label_y = _line_center_y(ln.box)
+            for nxt in ordered[i + 1:]:
+                dy = _line_center_y(nxt.box) - label_y
+                if dy < 8:
+                    continue
+                if dy > 120:
+                    break
+                cand = nxt.text.strip()
+                if cand and not re.search(r"(?i)\b(edit\s*pdf|comment|highlight|draw|fill|more\s*tools|dfcc|lb\s*finance|auto\s*generated)\b", cand):
+                    remarks = cand
+                    break
+            if remarks:
+                break
+    if remarks:
+        fields["Receiver Ref"] = remarks
 
     bank = _detect_bank(lines) or ""
     payer = PartyOut(name=payer_name, account=payer_acct)
@@ -8653,7 +8692,7 @@ def _extract_centered_fund_transfer_receipt(lines, include_lines: bool) -> Repay
     return _receipt_result(
         lines, fields, bank=bank, payer=payer, payee=payee,
         amount=amount, fee=None, total=amount, dt=dt,
-        reference=ref, remarks=None, include_lines=include_lines,
+        reference=ref, remarks=remarks, include_lines=include_lines,
     )
 
 

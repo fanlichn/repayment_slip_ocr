@@ -4041,13 +4041,13 @@ def _build_ipay_fields(lines) -> dict:
 
 
 def _looks_like_terminal_id_value(value: str) -> bool:
-    """CDM TIME 误取 TERMINAL ID 时的形态：如 RWELAWA2HT / RMATCIT2HT。"""
+    """CDM TIME 误取 TERMINAL ID 时的形态：如 RWELAWA2HT / RMATCIT2HT / RCHUNNA2NC。"""
     compact = re.sub(r"\s+", "", value or "")
     if re.search(r"\d{1,2}:\d{2}", compact):
         return False
     if re.search(r"(?i)bank|commercial|ceylon|deposit", compact):
         return False
-    return bool(re.match(r"(?i)^R?[A-Z]{3,}\d*[A-Z]*HT$", compact))
+    return bool(re.match(r"(?i)^R?[A-Z]{3,}\d*[A-Z]*(?:HT|NC)$", compact))
 
 
 def _normalize_cdm_terminal_id(value: str) -> Optional[str]:
@@ -4055,12 +4055,12 @@ def _normalize_cdm_terminal_id(value: str) -> Optional[str]:
     compact = re.sub(r"[^A-Za-z0-9]", "", value or "").upper()
     if not compact:
         return None
-    # Commercial CDM ID 通常是字母站点码 + 数字机号 + HT。
+    # Commercial CDM ID 通常是字母站点码 + 数字机号 + HT/NC。
     # OCR 常把机号 1 读成 T/I/L，把机号 2 读成 Z：ORMADAWTHT -> ORMADAW1HT，RKEYZERZHT -> RKEYZER2HT。
-    m = re.fullmatch(r"([A-Z]{5,12})([TILZ])HT", compact)
+    m = re.fullmatch(r"([A-Z]{5,12})([TILZ])(HT|NC)", compact)
     if m and not re.search(r"\d", m.group(1)):
         digit = "2" if m.group(2) == "Z" else "1"
-        compact = f"{m.group(1)}{digit}HT"
+        compact = f"{m.group(1)}{digit}{m.group(3)}"
     return compact if _looks_like_terminal_id_value(compact) else None
 
 
@@ -4100,7 +4100,7 @@ def _is_plausible_cdm_field_value(key: str, value: str) -> bool:
     if kn == "terminalid":
         return _normalize_cdm_terminal_id(v) is not None
     if kn == "trace":
-        return bool(re.match(r"^\d{3,6}$", v)) and not re.search(r"[/.\-]", v)
+        return bool(re.match(r"^\d{1,6}$", v)) and not re.search(r"[/.\-]", v)
     if kn == "transactionstatus":
         if re.search(r"(?i)source\s*of\s*funds|unknown", v):
             return False
@@ -4244,7 +4244,7 @@ def _extract_cdm_typed_substring(key: str, text: str) -> Optional[str]:
             return None
         if re.search(r"(?i)d\d{3,4}/\d{2}", text):
             return None
-        m = re.search(r"(?<![A-Za-z0-9])(\d{3,6})(?![A-Za-z0-9])", text)
+        m = re.search(r"(?<![A-Za-z0-9])(\d{1,6})(?![A-Za-z0-9])", text)
         return m.group(1) if m else None
     if kn == "transactionstatus":
         m = re.search(r"(?i)\b(successful|success|failed|fail|rejected)\b", text)
@@ -4816,7 +4816,7 @@ def _repair_cdm_typed_fields(fields: dict, lines) -> dict:
         fields.pop("Remarks", None)
     # TRACE：仅出现在日期残片里则丢弃
     tr = fields.get("TRACE")
-    if tr and re.match(r"^\d{3,6}$", str(tr)):
+    if tr and re.match(r"^\d{1,6}$", str(tr)):
         in_clean = False
         in_date_junk = False
         for ln in lines:
@@ -4826,7 +4826,7 @@ def _repair_cdm_typed_fields(fields: dict, lines) -> dict:
                 r"(?i)d\d{3,4}/\d{2}", ln.text
             ):
                 in_date_junk = True
-            elif re.fullmatch(r"\s*\d{3,6}\s*", ln.text):
+            elif re.fullmatch(r"\s*\d{1,6}\s*", ln.text):
                 in_clean = True
             elif re.search(rf"(?<!\d){re.escape(str(tr))}(?!\d)", ln.text) and not re.search(
                 r"[A-Za-z]{3,}", ln.text
@@ -9269,7 +9269,7 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
                         if dx <= max(180.0, height * 2) and -height * 0.5 <= dy <= max(200.0, height * 3):
                             slope = max(slope, 0.20)
                             break
-            if is_cdm and re.fullmatch(r"\d{3,6}", line.text.strip()):
+            if is_cdm and re.fullmatch(r"\d{2,6}", line.text.strip()):
                 for anchor in trace_anchors:
                     anchor_box = anchor.box
                     anchor_width = anchor_box[1][0] - anchor_box[0][0]
@@ -9897,7 +9897,7 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
         # 竖拍串位后，结构化 terminal/trace 也常被右侧银行名污染，以修复后的扁平字段为准
         if fields.get("TERMINAL ID") and _looks_like_terminal_id_value(fields["TERMINAL ID"]):
             terminal_id = fields["TERMINAL ID"]
-        if fields.get("TRACE") and re.match(r"^\d{3,6}$", str(fields["TRACE"])):
+        if fields.get("TRACE") and re.match(r"^\d{1,6}$", str(fields["TRACE"])):
             trace_no = fields["TRACE"]
         # Date & Time 合成后回写结构化 datetime
         for dt_key in ("Date & Time", "Transaction Date/Time"):

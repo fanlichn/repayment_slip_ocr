@@ -6490,6 +6490,34 @@ def test_centered_fund_transfer_receipt_multiline_txn_ref_and_receiver_ref():
     assert r.fields["Remarks"] == "Payment"
 
 
+def test_combank_cdm_nc_terminal_id_and_short_trace():
+    """Commercial Bank CDM：TERMINAL ID 以 NC 结尾（如 RCHUNNA2NC）及 2 位 TRACE（如 91）应正常提取。"""
+    lines = [
+        _lr("COMMERCIAL BANK", 250, 200, 750, 260),
+        _lr("CHUNNAKA CRM2 BR", 320, 320, 680, 360),
+        _lr("DATE", 180, 420, 280, 450), _lr("TIME", 420, 420, 520, 450), _lr("TERMINAL ID", 620, 420, 820, 450),
+        _lr("22/12/26", 180, 455, 310, 485), _lr("14:30", 420, 455, 520, 485), _lr("RCHUNNA2NC", 620, 455, 830, 485),
+        _lr("TRACE", 180, 510, 300, 540), _lr("91", 420, 510, 470, 540),
+        _lr("TRANSACTION", 180, 590, 360, 620), _lr(": CARDLESS DEPOSIT", 400, 590, 760, 620),
+        _lr("ACCOUNT NUMBER: 1001096962", 180, 650, 660, 680),
+        _lr("CUSTOMER NAME : LAK ARTHA SERVICES", 180, 710, 760, 740),
+        _lr("NARRATION:", 180, 780, 340, 810),
+        _lr("MOBILE NO.:", 180, 840, 340, 870),
+        _lr("SOURCE OF FUNDS: UNKNOWN", 180, 900, 560, 930),
+        _lr("DEPOSIT AMOUNT:", 180, 1080, 420, 1110), _lr("LKR", 480, 1080, 540, 1110), _lr("1,000.00", 660, 1080, 820, 1110),
+        _lr("TRANSACTION STATUS : SUCCESSFUL", 180, 1150, 740, 1180),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "commercial_bank"
+    assert r.amount == 1000.0
+    assert r.terminal_id == "RCHUNNA2NC"
+    assert r.trace_no == "91"
+    assert r.fields["TERMINAL ID"] == "RCHUNNA2NC"
+    assert r.fields["TRACE"] == "91"
+
+
+
 
 def test_seylan_cash_deposit_clipped_left_edge_tilted_and_rc_total():
     """Seylan CDM 凭条左缘裁切（E/TIME、SACTION NO、NO***、I Denosit）且倾斜、Rs 误读为 Rc 时应完整提取。"""

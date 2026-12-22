@@ -6481,6 +6481,7 @@ def test_centered_fund_transfer_receipt_multiline_txn_ref_and_receiver_ref():
     ]
     r = extract(lines)
     assert r.success is True
+    assert r.bank == "dfcc"
     assert r.amount == 500.0
     assert r.fields["Txn Ref"] == "SYMF202612221206227985606"
     assert r.fields["Payment Reference"] == "SYMF202612221206227985606"

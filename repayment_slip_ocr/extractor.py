@@ -8684,7 +8684,9 @@ def _extract_centered_fund_transfer_receipt(lines, include_lines: bool) -> Repay
     if remarks:
         fields["Receiver Ref"] = remarks
 
-    bank = _detect_bank(lines) or ""
+    bank = _detect_bank(lines) or (
+        "dfcc" if ref and ref.upper().startswith("SYMF") else ""
+    )
     payer = PartyOut(name=payer_name, account=payer_acct)
     payer.account_prefix, payer.account_last4 = _derive_account_parts(payer.account)
     payee = PartyOut(name=payee_name, account=payee_acct, bank=payee_bank)

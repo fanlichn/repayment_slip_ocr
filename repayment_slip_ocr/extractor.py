@@ -1018,9 +1018,10 @@ def _is_near_known_label(value: str) -> bool:
         if abs(len(compact) - len(lab)) > 3:
             continue
         # 少量替换：iobileno ↔ mobileno；accountnumiseh ↔ accountnumber
+        # 短标签（如 date/time/name）只允许 1 字符误差，避免把 case/cash/loan/paid 等常见备注误判为标签
         mismatch = sum(1 for a, b in zip(compact, lab) if a != b)
         mismatch += abs(len(compact) - len(lab))
-        limit = 3 if len(lab) >= 10 else 2
+        limit = 3 if len(lab) >= 10 else (2 if len(lab) >= 6 else 1)
         if mismatch <= limit:
             return True
     return False

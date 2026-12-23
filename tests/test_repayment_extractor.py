@@ -6517,6 +6517,33 @@ def test_combank_cdm_nc_terminal_id_and_short_trace():
     assert r.fields["TRACE"] == "91"
 
 
+def test_ipay_remarks_short_word_case_not_dropped_as_near_label():
+    """iPay 备注为 4 字母短词（如 case）时，不得因与 date 差 2 个字母而被误判为标签丢弃。"""
+    lines = [
+        _lr("Transaction Summary", 453, 604, 739, 638),
+        _lr("Rs.10,000.00", 516, 767, 681, 798),
+        _lr("Transaction Date", 162, 901, 346, 932), _lr("2026-12-23 10:45:15", 594, 901, 828, 938),
+        _lr("Transaction ID", 162, 982, 323, 1013), _lr("2026122305151400001", 594, 977, 851, 1013),
+        _lr("Type", 159, 1050, 225, 1083), _lr("Fund Transfer", 595, 1038, 753, 1084),
+        _lr("From", 159, 1131, 225, 1164), _lr("Sanjeewa", 596, 1102, 710, 1143),
+        _lr("National Savings Bank ********3998", 591, 1150, 978, 1190),
+        _lr("To", 159, 1229, 199, 1265), _lr("Commercial Bank PLC", 597, 1206, 845, 1243),
+        _lr("1001096962", 595, 1245, 742, 1291),
+        _lr("Recipient", 162, 1324, 271, 1355), _lr("lak avtha", 597, 1302, 701, 1332),
+        _lr("+94769245807", 603, 1349, 762, 1380),
+        _lr("Remarks", 158, 1401, 266, 1448), _lr("case", 597, 1408, 658, 1441),
+        _lr("Status", 161, 1488, 240, 1526), _lr("SUCCESS", 597, 1492, 718, 1523),
+        _lr("For more information, visit www.ipay.lk", 159, 1744, 511, 1772),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "ipay"
+    assert r.amount == 10000.0
+    assert r.fields["Remarks"] == "case"
+    assert r.references.remarks == "case"
+
+
+
 
 
 def test_seylan_cash_deposit_clipped_left_edge_tilted_and_rc_total():

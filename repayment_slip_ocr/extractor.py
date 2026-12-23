@@ -1601,6 +1601,10 @@ def _parse_datetime(s: str) -> Optional[str]:
         "%Y/%m/%d",
         "%Y-%m-%d",
         # MM/DD 美式日期兜底（如 "10/27/2026"）：仅当上面的 DD/MM 解析失败（月 > 12）时命中
+        "%m/%d/%Y %H:%M:%S",
+        "%m-%d-%Y %H:%M:%S",
+        "%m/%d/%Y %H:%M",
+        "%m-%d-%Y %H:%M",
         "%m/%d/%Y %I:%M:%S %p",
         "%m-%d-%Y %I:%M:%S %p",
         "%m/%d/%Y %I:%M %p",
@@ -5336,7 +5340,8 @@ def _synthesize_cdm_datetime_fields(fields: dict) -> dict:
     time_v = fields.get("TIME")
     if not date_v:
         return fields
-    if not _parse_datetime(str(date_v)):
+    parsed_date = _parse_datetime(str(date_v))
+    if not parsed_date:
         fields.pop("DATE", None)
         for key in ("Date & Time", "Transaction Date/Time"):
             if fields.get(key) and not _parse_datetime(str(fields[key])):
@@ -5351,13 +5356,13 @@ def _synthesize_cdm_datetime_fields(fields: dict) -> dict:
             fields["TIME"] = time_v
         else:
             fields.pop("TIME", None)
-    date_part = str(date_v).split()[0]
+    iso_date = parsed_date.split("T")[0]
     if time_v:
-        combined = f"{date_part} {time_v}:00"
+        combined = f"{iso_date} {time_v}:00"
         fields.setdefault("Date & Time", combined)
         fields.setdefault("Transaction Date/Time", combined)
     else:
-        fields.setdefault("Date & Time", date_part if " " in str(date_v) else f"{date_part} 00:00:00")
+        fields.setdefault("Date & Time", parsed_date.replace("T", " ") if " " in str(date_v) else f"{iso_date} 00:00:00")
     return fields
 
 
@@ -9511,8 +9516,51 @@ def _extract_bank_sms_alert(lines, include_lines: bool) -> RepaymentResult:
     )
 
 
+_CAMERA_WATERMARK_RE = re.compile(
+    r"(?i)\b(?:redmi\s*note|redminote|xiaomi|poco\s*[xfmc]|shot\s+on\s+|ai\s+(?:quad|triple|dual)\s+camera|samsung\s+galaxy|infinix|tecno\s+(?:spark|camon|pova))\b"
+)
+
+
+def _strip_camera_watermark_lines(lines):
+    """剔除照片底部的手机相机水印及其同行拍摄时间戳（如 REDMI NOTE 10S + 12/23/2026 12:40）。"""
+    if not lines:
+        return lines
+    ys = [_line_center_y(ln.box) for ln in lines if ln.box]
+    if not ys:
+        return lines
+    max_y = max(ys)
+    wm_bands = []
+    wm_ids = set()
+    for ln in lines:
+        if not ln.box:
+            continue
+        cy = _line_center_y(ln.box)
+        if cy >= max_y * 0.82 and _CAMERA_WATERMARK_RE.search(ln.text):
+            h = max(p[1] for p in ln.box) - min(p[1] for p in ln.box)
+            wm_bands.append((cy, max(36.0, h * 1.3)))
+            wm_ids.add(id(ln))
+    if not wm_bands:
+        return lines
+    cleaned = []
+    for ln in lines:
+        if id(ln) in wm_ids:
+            continue
+        cy = _line_center_y(ln.box) if ln.box else 0.0
+        if any(abs(cy - wy) <= tol for wy, tol in wm_bands):
+            txt = ln.text.strip()
+            if (
+                re.fullmatch(r"[0oO.\s]+", txt)
+                or _parse_datetime(txt) is not None
+                or re.search(r"\d{1,4}[/.-]\d{1,2}[/.-]\d{2,4}", txt)
+            ):
+                continue
+        cleaned.append(ln)
+    return cleaned
+
+
 def extract(lines, include_lines: bool = False) -> RepaymentResult:
     warnings: List[str] = []
+    lines = _strip_camera_watermark_lines(lines)
 
     if _is_wepay_confirmation(lines):
         return _extract_wepay_confirmation(lines, include_lines)
@@ -9600,10 +9648,15 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
         def usable_near_horizontal_line(line):
             box = line.box
             width = max(point[0] for point in box) - min(point[0] for point in box)
-            # Curved ATM slips can tilt the NOTES and deposit-total labels more
-            # than nearby numbers; keep the broader tolerance to these labels.
+            # Curved ATM slips can tilt the NOTES, deposit-total, and bottom status
+            # labels more than nearby numbers; keep broader tolerance to these rows.
             label = _norm_label(line.text)
-            slope = 0.24 if is_cdm and label in {"notes", "depositamount"} else (0.12 if is_cdm else 0.07)
+            is_curved_cdm_row = is_cdm and (
+                label in {"notes", "depositamount"}
+                or "transactionstatus" in label
+                or "success" in label
+            )
+            slope = 0.24 if is_curved_cdm_row else (0.12 if is_cdm else 0.07)
             if is_cdm and date_anchors:
                 date_text = _repair_cdm_date_ocr(line.text)
                 if date_text and _is_plausible_cdm_field_value("DATE", date_text):
@@ -9626,11 +9679,13 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
                     if dx > 0 and abs(_line_center_y(box) - expected_y) <= max(40.0, anchor_height):
                         slope = max(slope, 0.20)
                         break
+            height = max(point[1] for point in box) - min(point[1] for point in box)
+            side_limit = max(25.0, height * slope) if is_curved_cdm_row else 25.0
             return not _is_rotated_box(box) or (
                 abs(box[0][1] - box[1][1]) <= max(25.0, width * slope)
                 and abs(box[2][1] - box[3][1]) <= max(25.0, width * slope)
-                and abs(box[0][0] - box[3][0]) <= 25
-                and abs(box[1][0] - box[2][0]) <= 25
+                and abs(box[0][0] - box[3][0]) <= side_limit
+                and abs(box[1][0] - box[2][0]) <= side_limit
             )
         lines = [ln for ln in lines if usable_near_horizontal_line(ln)]
     else:

@@ -2034,6 +2034,32 @@ def _recognize_impl(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
                     candidate = _extract_timed(probe, include_lines=include_lines, pass_name="combank_cardless_status")
                     if (candidate.fields or {}).get("TRANSACTION STATUS"):
                         unique, result = probe, candidate
+    if _is_cdm_result(result) and not (result.fields or {}).get("TRANSACTION STATUS"):
+        source = _variant_img(variants, "color_raw")
+        if source is not None:
+            height, width = source.shape[:2]
+            dep_anchors = [
+                ln for ln in unique
+                if "depositamount" in _norm_main_label(ln.text)
+            ]
+            if dep_anchors:
+                dep = max(dep_anchors, key=lambda ln: _line_center_y(ln.box))
+                dep_bottom = max(p[1] for p in dep.box)
+                dep_h = max(24.0, dep_bottom - min(p[1] for p in dep.box))
+                y0 = int(max(0, dep_bottom - dep_h * 0.25))
+                y1 = int(min(height, dep_bottom + max(120.0, dep_h * 3.5)))
+                x0 = int(width * 0.10)
+                x1 = int(width * 0.92)
+                crop = source[y0:y1, x0:x1]
+                if crop.size > 0:
+                    with stage("ocr_cdm_bottom_status"):
+                        raw_extra = _engine.recognize(crop)
+                    extra = _offset_ocr_lines(raw_extra, dy=float(y0), dx=float(x0))
+                    if extra:
+                        probe = dedup_lines(unique + extra)
+                        candidate = _extract_timed(probe, include_lines=include_lines, pass_name="cdm_bottom_status")
+                        if (candidate.fields or {}).get("TRANSACTION STATUS"):
+                            unique, result = probe, candidate
     if result.bank == "nsb" and not result.datetime:
         source = _variant_img(variants, "color_raw")
         if source is not None:

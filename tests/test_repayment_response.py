@@ -323,3 +323,43 @@ def test_combank_total_deposit_cdm_preserves_blank_reference_as_null(monkeypatch
     assert result["REFERENCE"] is None
 
 
+def test_cdm_missing_transaction_status_triggers_bottom_crop_recovery(monkeypatch):
+    def line(text, x0, y0, x1, y1, conf=0.98):
+        return OcrLine(text=text, confidence=conf, box=[[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+
+    primary = [
+        line("COMMERCIAL BANK OF CEYLON PLC", 350, 410, 930, 455),
+        line("GAMPAHA-CRM3 BR", 524, 475, 851, 519),
+        line("DATE", 309, 561, 407, 618), line("TIME", 559, 585, 651, 636), line("TERMINAL ID", 780, 590, 1011, 634),
+        line("23/12/26", 310, 605, 485, 666), line("12:40", 560, 627, 668, 676), line("RGAMPAH3HT", 780, 622, 990, 669),
+        line("TRACE", 310, 684, 421, 741), line("6628", 559, 704, 648, 750),
+        line("TRANSACTION : CARDLESS DEPOSIT", 304, 804, 973, 873),
+        line("ACCOUNT NUMBER: 1001096962", 305, 896, 849, 946),
+        line("CUSTOMER NAME :LAK ARTHA SERVICES", 303, 977, 991, 1023),
+        line("SOURCE OF FUNDS:UNKNOWN", 296, 1300, 789, 1359),
+        line("DEPOSIT AMOUNT:", 289, 1595, 619, 1666),
+        line("LKR", 699, 1596, 770, 1638),
+        line("1,000.00", 908, 1589, 1088, 1647),
+    ]
+
+    calls = []
+
+    class Engine:
+        def recognize(self, image):
+            calls.append(image.shape)
+            if len(calls) == 1:
+                return primary
+            return [line("TRANSACTION STATUS : SUCCESSFUL", 150, 40, 800, 85, 0.96)]
+
+    image = np.zeros((1960, 1470, 3), dtype=np.uint8)
+    monkeypatch.setattr(main, "_engine", Engine())
+    monkeypatch.setattr(main, "load_image", lambda data: image)
+    monkeypatch.setattr(main, "build_variants", lambda *args, **kwargs: [{"name": "color_raw", "img": image}])
+
+    result = main._recognize_impl(b"image")
+    assert len(calls) >= 2
+    assert result["TRANSACTION STATUS"] == "SUCCESSFUL"
+    assert result["Date & Time"] == "2026-12-23 12:40:00"
+
+
+

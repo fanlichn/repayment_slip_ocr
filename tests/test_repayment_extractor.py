@@ -6543,6 +6543,44 @@ def test_ipay_remarks_short_word_case_not_dropped_as_near_label():
     assert r.references.remarks == "case"
 
 
+def test_cdm_ignores_redmi_camera_watermark_and_keeps_curved_status():
+    """底部 REDMI 相机水印及同行美式时间戳不得覆盖小票真实日期或造成 MM/DD/YYYY 格式泄漏；
+    底部弯曲的 TRANSACTION STATUS : SUCCESSFUL 行不得被水平度过滤丢弃。"""
+    def _poly(text, box, conf=0.98):
+        return OcrLine(text=text, confidence=conf, box=box)
+
+    lines = [
+        _lr("COMMERCIAL BANK OF CEYLON PLC", 350, 410, 930, 455),
+        _lr("GAMPAHA-CRM3 BR", 524, 475, 851, 519),
+        _lr("DATE", 309, 561, 407, 618), _lr("TIME", 559, 585, 651, 636), _lr("TERMINAL ID", 780, 590, 1011, 634),
+        _lr("20/12/26", 310, 605, 485, 666), _lr("12:40", 560, 627, 668, 676), _lr("RGAMPAH3HT", 780, 622, 990, 669),
+        _lr("TRACE", 310, 684, 421, 741), _lr("6628", 559, 704, 648, 750),
+        _lr("TRANSACTION : CARDLESS DEPOSIT", 304, 804, 973, 873),
+        _lr("ACCOUNT NUMBER: 1001096962", 305, 896, 849, 946),
+        _lr("CUSTOMER NAME :LAK ARTHA SERVICES", 303, 977, 991, 1023),
+        _lr("NARRATION:", 298, 1104, 516, 1146),
+        _lr("MOBILE NO. :", 296, 1220, 536, 1273),
+        _lr("SOURCE OF FUNDS:UNKNOWN", 296, 1300, 789, 1359),
+        _lr("NOTES", 287, 1436, 413, 1495), _lr("VALUE", 485, 1429, 604, 1480), _lr("AMOUNT", 955, 1432, 1082, 1473),
+        _lr("1", 399, 1525, 433, 1567), _lr("LKR 1,000.00", 483, 1508, 749, 1561), _lr("1,000.00", 910, 1508, 1086, 1561),
+        _poly("DEPOSIT AMOUNT:", [[289, 1622], [616, 1595], [619, 1639], [292, 1666]]),
+        _lr("LKR", 699, 1596, 770, 1638), _lr("1,000.00", 908, 1589, 1088, 1647),
+        # 底部弯曲超过 0.12 斜率的状态行
+        _poly("TRANSACTION STATUS : SUCCESSFUL", [[355, 1735], [1016, 1625], [1022, 1668], [361, 1778]]),
+        # 照片底部手机水印（拍于 12/23/2026，与小票 20/12/26 不同）
+        _lr("REDMI NOTE 10S", 64, 1910, 375, 1948),
+        _lr("12/23/2026 12:40", 1087, 1906, 1439, 1950),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "commercial_bank"
+    assert r.fields["DATE"] == "2026-12-20 00:00:00"
+    assert r.fields["Date & Time"] == "2026-12-20 12:40:00"
+    assert r.fields["Transaction Date/Time"] == "2026-12-20 12:40:00"
+    assert r.fields["TRANSACTION STATUS"] == "SUCCESSFUL"
+
+
+
 
 
 

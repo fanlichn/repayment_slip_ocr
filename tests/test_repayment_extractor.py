@@ -7098,3 +7098,228 @@ def test_dialog_pay_sinhala_ui_and_tilted_to_row():
     assert r.fields["Transaction Reference"] == "014985"
     assert r.fields["Transaction Status"] == "Submitted"
 
+
+def test_centrix_receipt_extracts_all_fields():
+    """Centrix App 转账回执应识别出金额、状态、日期、收付款方、银行、参考号与备注。"""
+    lines = [
+        _lr("INFORMATION", 120, 700, 320, 745, 1.00),
+        _lr("Amount", 120, 815, 250, 850, 1.00),
+        _lr("Rs. 3000.00", 890, 815, 1110, 850, 1.00),
+        _lr("Status", 120, 950, 230, 990, 1.00),
+        _lr("SUCCESS", 910, 950, 1110, 990, 1.00),
+        _lr("Date", 115, 1088, 202, 1128, 1.00),
+        _lr("22 Dec 2026, 05:27 PM", 700, 1088, 1110, 1128, 1.00),
+        _lr("Beneficiary Name", 115, 1220, 418, 1263, 1.00),
+        _lr("Lak Artha Services Pvt Ltd", 650, 1220, 1110, 1263, 0.99),
+        _lr("To Account No", 115, 1353, 350, 1401, 1.00),
+        _lr("1001096962", 891, 1353, 1112, 1401, 1.00),
+        _lr("To Bank", 115, 1493, 270, 1536, 1.00),
+        _lr("Commercial bank PLC", 724, 1493, 1107, 1536, 1.00),
+        _lr("Paid Using", 115, 1625, 307, 1677, 1.00),
+        _lr("Peoples bank - 1658", 750, 1625, 1110, 1677, 1.00),
+        _lr("Description", 117, 1769, 311, 1808, 1.00),
+        _lr("loan payment", 860, 1769, 1110, 1808, 0.98),
+        _lr("Transaction ID", 115, 1904, 350, 1945, 1.00),
+        _lr("4626241", 956, 1904, 1107, 1943, 1.00),
+        _lr("Paid via", 540, 2060, 680, 2095, 0.99),
+        _lr("centrix", 500, 2150, 700, 2210, 0.99),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "centrix"
+    assert r.status == "success"
+    assert r.amount == 3000.0
+    assert r.datetime == "2026-12-22T17:27:00"
+    assert r.payee.name == "Lak Artha (Pvt) Ltd"
+    assert r.payee.account == "1001096962"
+    assert r.payee.bank == "Commercial bank PLC"
+    assert r.payer.bank == "Peoples bank"
+    assert r.payer.account == "1658"
+    assert r.fields["Amount"] == "LKR 3,000.00"
+    assert r.fields["Date & Time"] == "2026-12-22 17:27:00"
+    assert r.fields["Transaction Reference"] == "4626241"
+    assert r.fields["Remarks"] == "loan payment"
+
+
+def test_seylan_fund_transfer_receipt_pdf_extracts_all_fields():
+    """Seylan 网银 PDF 转账回执（Source Account / Destination Account Details）应正确提取全部字段。"""
+    lines = [
+        _lr("SEYLAN", 180, 360, 340, 420, 1.00),
+        _lr("Fund Transfer Receipt", 100, 500, 500, 550, 1.00),
+        _lr("Transaction Reference", 100, 600, 340, 635, 1.00),
+        _lr("FT0010775317", 380, 600, 560, 635, 1.00),
+        _lr("Transaction Type", 100, 640, 300, 675, 1.00),
+        _lr("INTERNAL", 380, 640, 520, 675, 1.00),
+        _lr("Transaction Date/Time", 100, 680, 340, 715, 1.00),
+        _lr("2026/12/22 06:20:01", 380, 680, 600, 715, 1.00),
+        _lr("Amount", 100, 720, 200, 750, 1.00),
+        _lr("LKR 5,000.00", 380, 720, 540, 750, 0.98),
+        _lr("Status", 100, 755, 200, 785, 1.00),
+        _lr("Completed", 380, 755, 520, 785, 1.00),
+        _lr("Beneficiary Reference", 100, 790, 320, 825, 1.00),
+        _lr("W A Dinesh", 380, 790, 530, 825, 1.00),
+        _lr("Transaction Purpose", 100, 828, 320, 860, 1.00),
+        _lr("Rent or Lease payment", 380, 828, 630, 860, 1.00),
+        _lr("Source Account", 100, 895, 280, 930, 1.00),
+        _lr("Account No", 100, 965, 240, 1000, 1.00),
+        _lr("065013893692001", 380, 965, 590, 1000, 1.00),
+        _lr("Account Type", 100, 1005, 260, 1040, 1.00),
+        _lr("Current Account", 380, 1005, 570, 1040, 1.00),
+        _lr("Destination Account Details", 100, 1075, 390, 1110, 1.00),
+        _lr("Account No", 100, 1145, 240, 1180, 1.00),
+        _lr("175013968708001", 380, 1145, 590, 1180, 1.00),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "seylan_bank"
+    assert r.status == "success"
+    assert r.amount == 5000.0
+    assert r.datetime == "2026-12-22T06:20:01"
+    assert r.payer.account == "065013893692001"
+    assert r.payee.account == "175013968708001"
+    assert r.payee.bank == "Seylan Bank"
+    assert r.fields["Amount"] == "LKR 5,000.00"
+    assert r.fields["Transaction Reference"] == "FT0010775317"
+    assert r.fields["Payer Account No"] == "065013893692001"
+    assert r.fields["Beneficiary Account Number"] == "175013968708001"
+    assert r.fields["Remarks"] == "W A Dinesh"
+
+
+def test_peoples_bank_scrolled_email_cefts_extracts_all_fields():
+    """People's Bank 邮件回执顶部滚动截断且 Payment Mode 为 CEFTS（无 LANKAPAY）时，仍应命中邮件抽取器。"""
+    lines = [
+        _lr("Instruction : 2026-12-22 08:26", 82, 366, 682, 468, 1.00),
+        _lr("Date", 89, 428, 190, 478, 1.00),
+        _lr("Transfer", 86, 483, 260, 542, 1.00),
+        _lr(": 2026-12-22 08:26", 309, 514, 675, 564, 1.00),
+        _lr("Date", 87, 539, 193, 589, 1.00),
+        _lr("Reference", 86, 600, 298, 653, 1.00),
+        _lr("2612222608608415", 314, 653, 704, 703, 1.00),
+        _lr("No.", 87, 656, 164, 706, 1.00),
+        _lr("From", 80, 713, 200, 770, 1.00),
+        _lr(": 2**644", 305, 761, 477, 817, 1.00),
+        _lr("Account", 86, 763, 260, 820, 1.00),
+        _lr("No.", 84, 822, 159, 867, 1.00),
+        _lr("To", 87, 881, 147, 928, 1.00),
+        _lr("Account", 87, 928, 257, 975, 1.00),
+        _lr(": 1**962", 300, 928, 473, 975, 0.99),
+        _lr("No.", 87, 981, 159, 1028, 1.00),
+        _lr("Transfer", 87, 1042, 254, 1092, 1.00),
+        _lr(": LKR 500.00", 305, 1066, 557, 1120, 1.00),
+        _lr("Amount", 87, 1095, 251, 1142, 1.00),
+        _lr("Charges", 89, 1158, 257, 1206, 1.00),
+        _lr(": LKR 25.00", 309, 1164, 531, 1203, 1.00),
+        _lr("Exchange", 83, 1330, 286, 1387, 1.00),
+        _lr(" : 1.0000000", 264, 1347, 543, 1418, 0.95),
+        _lr("Rate", 83, 1380, 183, 1432, 1.00),
+        _lr("Beneficiary : LAK ARTHA", 87, 1447, 562, 1495, 1.00),
+        _lr("Name", 84, 1497, 211, 1547, 1.00),
+        _lr("SERVICES PVT LTD", 312, 1503, 678, 1542, 1.00),
+        _lr("Payment", 80, 1555, 266, 1615, 1.00),
+        _lr(": CEFTS", 302, 1580, 465, 1637, 1.00),
+        _lr("Mode", 77, 1602, 206, 1662, 1.00),
+        _lr(" Beneficiary : Commercial Banke", 76, 1663, 679, 1768, 0.94),
+        _lr("Bank", 81, 1722, 190, 1772, 1.00),
+        _lr("PLC", 309, 1750, 392, 1795, 1.00),
+        _lr("Name", 81, 1772, 208, 1822, 1.00),
+        _lr("Beneficiary", 80, 1830, 304, 1890, 1.00),
+        _lr(": Head Office.", 312, 1895, 557, 1934, 0.95),
+        _lr("Branch", 84, 1886, 225, 1936, 1.00),
+        _lr("Name", 77, 1933, 209, 1990, 1.00),
+        _lr("Remark", 81, 2000, 242, 2047, 1.00),
+        _lr(": UPTX5Z", 306, 2003, 493, 2050, 1.00),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "peoples_bank"
+    assert r.amount == 500.0
+    assert r.fee == 25.0
+    assert r.total_debit == 525.0
+    assert r.payer.name is None
+    assert r.payer.account == "2**644"
+    assert r.payee.account == "1**962"
+    assert r.payee.name == "LAK ARTHA SERVICES PVT LTD"
+    assert r.payee.bank == "Commercial Bank PLC"
+    assert r.fields["Reference No."] == "2612222608608415"
+    assert r.fields["Beneficiary Branch Name"] == "Head Office"
+    assert r.fields["Date & Time"] == "2026-12-22 08:26:00"
+    assert r.fields["Remarks"] == "UPTX5Z"
+
+
+def test_peoples_web_interbank_result_cut_off_does_not_steal_header_as_payer_name():
+    """People's Bank 网页端 Interbank Fund Transfer Result 底部截断时，不应把标题误抽为 Payer Name，且应保留参考号与付款账号/姓名。"""
+    lines = [
+        _lr("PEOPLE'S", 140, 310, 280, 365, 0.98),
+        _lr("InterbankFund Transfer'Result", 80, 560, 780, 620, 0.98),
+        _lr("Transaction Successful", 380, 960, 920, 1030, 1.00),
+        _lr("Reference Number I", 380, 1070, 870, 1138, 0.99),
+        _lr("2612222609551777", 380, 1180, 880, 1245, 1.00),
+        _lr("From Account", 80, 1680, 440, 1740, 0.99),
+        _lr("From", 100, 1865, 220, 1925, 1.00),
+        _lr("LKR 192-2-001-6-", 110, 1935, 500, 1995, 0.99),
+        _lr("0064463 RM", 110, 2000, 420, 2060, 1.00),
+        _lr("NAMAL", 110, 2070, 310, 2130, 1.00),
+        _lr("PRIYADARSHA", 110, 2135, 460, 2195, 1.00),
+        _lr("Transfer Information", 80, 2280, 590, 2345, 0.99),
+        _lr("Payment Mode", 110, 2475, 400, 2535, 1.00),
+        _lr("Immediate", 110, 2545, 370, 2605, 1.00),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "peoples_bank"
+    assert r.status == "success"
+    assert r.amount is None
+    assert r.payer.account == "LKR 192-2-001-6-0064463"
+    assert r.payer.name == "RM NAMAL PRIYADARSHA"
+    assert r.fields["Reference Number"] == "2612222609551777"
+    assert r.fields["Payment Mode"] == "Immediate"
+    assert r.fields["Status"] == "Transaction Successful"
+
+
+def test_seylan_transfer_voucher_rotation_and_extraction():
+    """Seylan Bank 竖拍 FUNDS TRANSFER VOUCHER 应检测 90 度旋转并从机打验讫块提取转出/转入账号、金额、日期与参考号。"""
+    import cv2
+    from repayment_slip_ocr.main import _sideways_seylan_voucher_rotation
+
+    sideways = [
+        _lr("SSEYLAN", 870, 270, 950, 495, 0.90),
+        _lr("FUNDS TRANSFER VOUCHER", 846, 910, 905, 1310, 0.97),
+        _lr("PLEASE DEBIT MY ACCOUNT/", 765, 290, 832, 825, 0.92),
+        _lr("Account Transfer", 509, 695, 545, 935, 0.96),
+        _lr("ValueDate 2026-12-22", 485, 425, 530, 760, 0.94),
+        _lr("Amount", 368, 190, 408, 325, 1.00),
+        _lr("AUTHORIZED", 188, 1100, 218, 1245, 1.00),
+        _lr("SIGNATORY", 152, 1100, 183, 1235, 1.00),
+    ]
+    assert _sideways_seylan_voucher_rotation(sideways, 900) == cv2.ROTATE_90_COUNTERCLOCKWISE
+
+    upright = [
+        _lr("SEYLAN", 350, 50, 520, 110, 1.00),
+        _lr("FUNDS TRANSFER VOUCHER", 900, 80, 1300, 120, 0.97),
+        _lr("0060 2026-12-22 16:31:13", 300, 390, 720, 430, 0.93),
+        _lr("0060 2025-12-22 16:31:13", 300, 392, 720, 432, 0.98),
+        _lr("Account Transfer", 750, 390, 980, 430, 0.97),
+        _lr("ValueDate 2026-12-22", 400, 430, 740, 470, 0.95),
+        _lr("00012874712", 780, 430, 980, 470, 0.99),
+        _lr("Dr.006000832608145SUS-CRMEXCESS", 300, 470, 860, 510, 0.99),
+        _lr("Cr.175013968708001LAKARTHASERV", 300, 510, 860, 550, 0.99),
+        _lr("Amount", 300, 555, 430, 595, 1.00),
+        _lr("LKR", 450, 555, 520, 595, 1.00),
+        _lr("21,700.00", 600, 555, 780, 595, 0.95),
+        _lr("***21,700.000", 580, 557, 790, 597, 0.94),
+        _lr("REV CASH EXCESS ON 22/12/2026", 300, 640, 860, 680, 1.00),
+    ]
+    r = extract(upright)
+    assert r.success is True
+    assert r.bank == "seylan_bank"
+    assert r.amount == 21700.0
+    assert r.datetime == "2026-12-22T16:31:13"
+    assert r.payer.account == "006000832608145"
+    assert r.payer.name == "SUS-CRM EXCESS"
+    assert r.payee.account == "175013968708001"
+    assert r.payee.name == "Lak Artha (Pvt) Ltd"
+    assert r.fields["Amount"] == "LKR 21,700.00"
+    assert r.fields["Transaction Reference"] == "00012874712"
+    assert r.fields["Remarks"] == "REV CASH EXCESS ON 22/12/2026"
+
+

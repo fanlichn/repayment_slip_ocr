@@ -1864,6 +1864,36 @@ def _sideways_nsb_pay_rotation(lines: List[OcrLine], image_width: int) -> Option
     return cv2.ROTATE_90_CLOCKWISE if difference > 0 else cv2.ROTATE_90_COUNTERCLOCKWISE
 
 
+def _sideways_seylan_voucher_rotation(lines: List[OcrLine], image_width: int) -> Optional[int]:
+    """Detect a sideways Seylan Bank funds transfer voucher from vertical header and validation anchors."""
+    headers, body = [], []
+    has_seylan = has_voucher = False
+    for line in lines:
+        if not _is_tall_box(line.box):
+            continue
+        label = re.sub(r"[^a-z]", "", line.text.lower())
+        x = _line_center_x(line.box)
+        if "seylan" in label:
+            has_seylan = True
+            headers.append(x)
+        elif "fundstransfervoucher" in label or label.startswith(("pleasedebitmyaccount", "andcreditaccount")):
+            has_voucher |= "fundstransfervoucher" in label
+            headers.append(x)
+        elif (
+            "accounttransfer" in label
+            or "valuedate" in label
+            or "revcashexcess" in label
+            or label in {"amount", "authorized", "signatory"}
+        ):
+            body.append(x)
+    if not has_seylan or not has_voucher or not headers or not body:
+        return None
+    difference = float(np.median(body) - np.median(headers))
+    if abs(difference) < image_width * 0.1:
+        return None
+    return cv2.ROTATE_90_CLOCKWISE if difference > 0 else cv2.ROTATE_90_COUNTERCLOCKWISE
+
+
 def _verify_cdm_account_conflict(engine, variants, conflict):
     """Confirm a conflicting account with two separately preprocessed crops."""
     anchor, candidates = conflict
@@ -1973,6 +2003,8 @@ def _recognize_impl(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
                 rotation = _sideways_seylan_rotation(lines, img.shape[1])
             if rotation is None:
                 rotation = _sideways_nsb_pay_rotation(lines, img.shape[1])
+            if rotation is None:
+                rotation = _sideways_seylan_voucher_rotation(lines, img.shape[1])
             if rotation is not None:
                 orientation_checked = True
                 img = cv2.rotate(img, rotation)

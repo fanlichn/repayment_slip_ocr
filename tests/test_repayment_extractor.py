@@ -7485,4 +7485,42 @@ def test_inline_transaction_successful_receipt_extracts_all_fields():
     assert r_noisy.fields["Beneficiary Account Number"] == "1001096962"
 
 
+def test_sinhala_combank_digital_with_sampath_beneficiary_extracts_bank_name_remarks_and_time():
+    """僧伽罗语 ComBank Digital 转账至 Sampath Bank 时，bank 仍应判为 commercial_bank，
+    并完整提取短昵称 Beneficiary Name (lak)、内联备注 (-kumara) 与完整时间 (11.05 AM)。"""
+    lines = [
+        _lr("11:06", 75, 29, 178, 69, 0.99),
+        _lr("soGca!", 377, 811, 701, 888, 0.61),
+        _lr("LKR 5,050.00", 301, 932, 744, 1004, 0.99),
+        _lr("Cas36G 65y3 3o6", 282, 1054, 767, 1110, 0.53),
+        _lr("lak", 560, 1258, 643, 1314, 0.99),
+        _lr("000911004008", 386, 1326, 693, 1382, 0.99),
+        _lr("Sampath Bank PLC", 363, 1545, 717, 1597, 0.99),
+        _lr("Sesoocs -kumara", 371, 1726, 692, 1782, 0.94),
+        _lr("-185532/167411573", 350, 1865, 712, 1917, 0.99),
+        _lr("E3cs es 6@ -24/12/2026 : 11.05 AM", 229, 1966, 976, 2020, 0.92),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "commercial_bank"
+    assert r.amount == 5050.0
+    assert r.datetime == "2026-12-24T11:05:00"
+    assert r.payee.name == "lak"
+    assert r.payee.account == "000911004008"
+    assert r.payee.bank == "Sampath Bank PLC"
+    assert r.references.bank_reference_number == "185532/167411573"
+    assert r.references.receiver_ref == "kumara"
+    assert r.references.remarks == "kumara"
+    assert r.fields["Amount"] == "LKR 5,050.00"
+    assert r.fields["Beneficiary Name"] == "lak"
+    assert r.fields["Beneficiary Account Number"] == "000911004008"
+    assert r.fields["Beneficiary Bank"] == "Sampath Bank PLC"
+    assert r.fields["Receiver Reference"] == "kumara"
+    assert r.fields["Remarks"] == "kumara"
+    assert r.fields["Payment Reference"] == "185532/167411573"
+    assert r.fields["Transaction Reference"] == "185532/167411573"
+    assert r.fields["Date & Time"] == "2026-12-24 11:05:00"
+
+
+
 

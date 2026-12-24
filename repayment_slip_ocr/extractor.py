@@ -9034,6 +9034,29 @@ def _extract_sinhala_centered_transfer_receipt(lines, include_lines: bool) -> Re
         if above:
             payee_name = "Lak Artha (Pvt) Ltd"
             fields["Beneficiary Name"] = payee_name
+        else:
+            acct_h = (
+                max(20.0, max(p[1] for p in acct_ln.box) - min(p[1] for p in acct_ln.box))
+                if acct_ln
+                else 50.0
+            )
+            max_gap = max(150.0, 2.6 * acct_h)
+            name_cands = []
+            for ln in ordered:
+                cy = _line_center_y(ln.box)
+                if cy <= (amount_y or 0) + 10 or cy >= acct_y - 10 or (acct_y - cy) > max_gap:
+                    continue
+                if ln.confidence < 0.78:
+                    continue
+                cand = ln.text.strip().rstrip(".")
+                if not re.fullmatch(r"[A-Za-z][A-Za-z .()&'-]{1,45}", cand):
+                    continue
+                if re.search(r"(?i)\b(to|from|lkr|rs|bank|back|recent|transfer|successful)\b", cand):
+                    continue
+                name_cands.append((cy, ln.confidence, cand))
+            if name_cands:
+                payee_name = max(name_cands, key=lambda item: (item[0], item[1]))[2]
+                fields["Beneficiary Name"] = payee_name
 
     bank_ln = next(
         (ln for ln in ordered
@@ -9041,39 +9064,90 @@ def _extract_sinhala_centered_transfer_receipt(lines, include_lines: bool) -> Re
         None,
     )
     payee_bank = bank_ln.text.strip().rstrip(".") if bank_ln else None
+    bank_y = _line_center_y(bank_ln.box) if bank_ln else acct_y
     if payee_bank:
         fields["Beneficiary Bank"] = payee_bank
 
     ref = None
-    remarks = None
+    ref_y = None
     dt = None
+    dt_y = None
     for ln in ordered:
         txt = ln.text.strip()
+        cy = _line_center_y(ln.box)
         m_ref = re.search(r"-(\d{5,}/\d{5,})", txt)
         if m_ref and ref is None:
             ref = m_ref.group(1)
+            ref_y = cy
             fields["Payment Reference"] = ref
             fields["Transaction Reference"] = ref
             continue
-        m_dt = re.search(r"-(\d{2}/\d{2}/\d{4})", txt)
-        if m_dt and dt is None:
-            parsed = _parse_datetime(m_dt.group(1))
-            if parsed:
+        m_dt = re.search(
+            r"-(\d{2}/\d{2}/\d{4})(?:\s*[:：.-]?\s*(\d{1,2})[.:/](\d{2})\s*([AaPp][Mm])?\b)?",
+            txt,
+        )
+        if m_dt:
+            date_part = m_dt.group(1)
+            hh, mm, ampm = m_dt.group(2), m_dt.group(3), m_dt.group(4)
+            parsed = None
+            has_time = False
+            if hh is not None and mm is not None:
+                time_part = f"{hh}:{mm}" + (f" {ampm.upper()}" if ampm else "")
+                parsed = _parse_datetime(f"{date_part} {time_part}")
+                has_time = parsed is not None and not parsed.endswith("T00:00:00")
+            if parsed is None:
+                parsed = _parse_datetime(date_part)
+            if parsed and (dt is None or (has_time and dt.endswith("T00:00:00"))):
                 dt = parsed
+                dt_y = cy
                 fields["Date & Time"] = parsed.replace("T", " ")
-            continue
-        if remarks is None and re.match(r"^-\s*\d{9,10}\s+[A-Za-z]", txt):
-            remarks = txt.lstrip("-").strip()
-            fields["Remarks"] = remarks
 
-    bank = "commercial_bank" if payee_bank and "commercial" in payee_bank.lower() else (_detect_bank(lines) or "")
+    remarks = None
+    lower_bound_y = bank_y if bank_y is not None else (acct_y or amount_y or 0.0)
+    upper_cands = [y for y in (ref_y, dt_y) if y is not None]
+    upper_bound_y = min(upper_cands) if upper_cands else float("inf")
+    remark_cands: list[tuple[int, float, str]] = []
+    for ln in ordered:
+        txt = ln.text.strip()
+        cy = _line_center_y(ln.box)
+        if re.search(r"-(\d{5,}/\d{5,})", txt) or re.search(r"-(\d{2}/\d{2}/\d{4})", txt):
+            continue
+        if txt.startswith("-"):
+            cand = txt.lstrip("-").strip()
+            if re.match(r"^(?:\d{9,10}\s+[A-Za-z]|[A-Za-z0-9][A-Za-z0-9 ./_&-]{1,48}$)", cand):
+                in_band = 1 if (lower_bound_y + 10 < cy < upper_bound_y - 10) else 0
+                remark_cands.append((in_band + 1, ln.confidence, cand))
+            continue
+        if not (lower_bound_y + 10 < cy < upper_bound_y - 10) or ln.confidence < 0.70:
+            continue
+        m_inline = re.search(r"\s-\s*([A-Za-z0-9][A-Za-z0-9 ./_&-]{1,48})$", txt)
+        if m_inline:
+            remark_cands.append((2, ln.confidence, m_inline.group(1).strip()))
+            continue
+        m_tight = re.search(r"-([A-Za-z0-9][A-Za-z0-9 ./_&]{1,48})$", txt)
+        if m_tight:
+            remark_cands.append((1, ln.confidence, m_tight.group(1).strip()))
+    if remark_cands:
+        remarks = max(remark_cands, key=lambda item: (item[0], item[1]))[2]
+        fields["Receiver Reference"] = remarks
+        fields["Remarks"] = remarks
+
+    has_combank_cue = bool(ref) or any(re.search(r"-\d{2}/\d{2}/\d{4}", ln.text) for ln in lines)
+    if has_combank_cue or (payee_bank and "commercial" in payee_bank.lower()):
+        bank = "commercial_bank"
+    else:
+        non_payee_lines = [ln for ln in lines if ln is not bank_ln]
+        bank = _detect_bank(non_payee_lines) or _detect_bank(lines) or ""
     payee = PartyOut(name=payee_name, account=payee_acct, bank=payee_bank)
     payee.account_prefix, payee.account_last4 = _derive_account_parts(payee.account)
-    return _receipt_result(
+    res = _receipt_result(
         lines, fields, bank=bank, payer=PartyOut(), payee=payee,
         amount=amount, fee=None, total=amount, dt=dt,
         reference=ref, remarks=remarks, include_lines=include_lines,
     )
+    if remarks:
+        res.references.receiver_ref = remarks
+    return res
 
 
 def _is_seylan_mobile_receipt(lines) -> bool:

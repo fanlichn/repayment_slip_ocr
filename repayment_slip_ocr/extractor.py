@@ -1567,6 +1567,14 @@ def _parse_datetime(s: str) -> Optional[str]:
     # Some receipts append PM to an already 24-hour time (e.g. 13:38 PM).
     s = re.sub(r"(?i)\b(1[3-9]|2[0-3]):([0-5]\d)\s*PM\b", r"\1:\2", s)
     s = re.sub(r"\s+", " ", s).strip()
+    # Reorder "HH:MM AM - DD/MM/YYYY" (e.g. "01.28 PM - 23.12.2026") to "DD/MM/YYYY HH:MM AM".
+    m_rev = re.fullmatch(
+        r"(\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM))?)\s*[-–]\s*(\d{1,4}[/-]\d{1,2}[/-]\d{1,4})",
+        s,
+        re.IGNORECASE,
+    )
+    if m_rev:
+        s = f"{m_rev.group(2)} {m_rev.group(1)}".strip()
     formats = [
         "%Y/%m/%d %H:%M",
         "%Y-%m-%d %H:%M",
@@ -5405,9 +5413,198 @@ def _normalize_combank_bank_reference(value: str) -> Optional[str]:
     return v if re.search(r"\d{6,}", v) else None
 
 
+def _normalize_masked_account(text: str) -> Optional[str]:
+    compact = re.sub(r"\s+", "", text or "")
+    if re.fullmatch(r"\d{1,4}[*+xX]{3,}\d{2,6}", compact):
+        return re.sub(r"\+", "*", compact)
+    if re.fullmatch(r"[*+xX]{3,}\d{2,6}", compact):
+        return re.sub(r"\+", "*", compact)
+    return None
+
+
+def _recover_clipped_combank_ereceipt_fields(lines, fields: dict) -> None:
+    """Recover right-column fields on Transfer within ComBank e-Receipts whose left labels are cropped."""
+    if not any("transfer within combank" in (ln.text or "").lower() for ln in lines):
+        return
+    required = (
+        "Bank Reference Number",
+        "Transfer Amount",
+        "Beneficiary Account Number",
+        "Transaction Date/Time",
+    )
+    if all(fields.get(k) for k in required):
+        return
+
+    ordered = _sorted_by_y(lines)
+    header_y = next(
+        (_line_center_y(ln.box) for ln in ordered if "transfer within combank" in (ln.text or "").lower()),
+        None,
+    )
+    if header_y is None:
+        return
+    footer_y = next(
+        (
+            min(p[1] for p in ln.box)
+            for ln in ordered
+            if _line_center_y(ln.box) > header_y
+            and re.search(
+                r"(?i)(?:e-?receipt\s+reference|page\s+\d+\s*(?:of|af)\s*\d+|combank\.net|sir\s+razik|bristol\s+street|all\s+rights\s+reserved)",
+                ln.text or "",
+            )
+        ),
+        float("inf"),
+    )
+
+    candidates = []
+    for ln in ordered:
+        cy = _line_center_y(ln.box)
+        if cy <= header_y + 10 or cy >= footer_y:
+            continue
+        x0 = min(p[0] for p in ln.box)
+        if x0 < 380:
+            continue
+        txt = _clean(ln.text or "")
+        if not txt or _looks_like_label_text(txt):
+            continue
+        candidates.append((cy, x0, ln.confidence, txt))
+
+    if len(candidates) < 4:
+        return
+
+    col_x = statistics.median(x0 for _, x0, _, _ in candidates)
+    aligned = [item for item in candidates if abs(item[1] - col_x) <= 80.0]
+    if len(aligned) < 4:
+        return
+
+    # Cluster overlapping OCR variants on the same row.
+    clusters: list[list[tuple[float, float, float, str]]] = []
+    for item in sorted(aligned, key=lambda t: t[0]):
+        if clusters and abs(item[0] - clusters[-1][0][0]) <= 18.0:
+            clusters[-1].append(item)
+        else:
+            clusters.append([item])
+
+    rows: list[str] = []
+    for cluster in clusters:
+        # Prefer pure '*'/'x' masked accounts over '+' variants, and standard spaced datetimes.
+        def _rank(item: tuple[float, float, float, str]) -> tuple[int, float]:
+            _, _, conf, txt = item
+            bonus = 0
+            if _normalize_masked_account(txt) and "+" not in txt:
+                bonus += 1
+            if re.fullmatch(r"O6000\d{7,10}", txt):
+                bonus += 1
+            if re.search(r"\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}\s*(?:AM|PM)", txt, re.I):
+                bonus += 1
+            return (bonus, conf)
+
+        best_txt = max(cluster, key=_rank)[3]
+        masked = _normalize_masked_account(best_txt)
+        rows.append(masked or best_txt)
+
+    idx_ref = next(
+        (i for i, txt in enumerate(rows) if re.fullmatch(r"[Oo0]?6000\d{7,10}", re.sub(r"\s+", "", txt))),
+        None,
+    )
+    if idx_ref is not None and not fields.get("Bank Reference Number"):
+        norm_ref = _normalize_combank_bank_reference(rows[idx_ref])
+        if norm_ref:
+            fields["Bank Reference Number"] = norm_ref
+
+    idx_dt = next(
+        (
+            i for i, txt in enumerate(rows)
+            if re.search(r"\d{1,2}[/.-]\d{1,2}[/.-]\d{4}.*\d{1,2}[.:]\d{2}", txt)
+            and _parse_datetime(txt)
+        ),
+        None,
+    )
+    if idx_dt is not None:
+        if not fields.get("Transaction Date/Time"):
+            fields["Transaction Date/Time"] = rows[idx_dt]
+        for j in range(idx_dt + 1, len(rows)):
+            txt = rows[j]
+            if not fields.get("Payment Date") and re.fullmatch(r"\d{1,2}[-/]\d{1,2}[-/]\d{2,4}", txt):
+                fields["Payment Date"] = txt
+            elif not fields.get("Status") and re.fullmatch(
+                r"(?i)(?:completed|successful|success|failed|declined|pending)", txt
+            ):
+                fields["Status"] = txt
+
+    end_body = idx_dt if idx_dt is not None else len(rows)
+    curr_indices = [
+        i for i in range((idx_ref + 1) if idx_ref is not None else 0, end_body)
+        if re.fullmatch(r"(?i)(?:LKR|USD|EUR|GBP)", rows[i])
+    ]
+
+    idx_amt: Optional[int] = None
+    idx_bene_acct: Optional[int] = None
+    if len(curr_indices) >= 2:
+        c1, c2 = curr_indices[0], curr_indices[1]
+        fields.setdefault("Transfer Currency", rows[c1].upper())
+        fields.setdefault("Beneficiary's Account Currency", rows[c2].upper())
+        if c1 > 0:
+            amt_val = _parse_money(rows[c1 - 1])
+            if (
+                amt_val is not None
+                and amt_val >= 1
+                and not re.fullmatch(r"\d{8,}", re.sub(r"\s+", "", rows[c1 - 1]))
+                and not _normalize_masked_account(rows[c1 - 1])
+            ):
+                idx_amt = c1 - 1
+                fields.setdefault("Transfer Amount", rows[idx_amt])
+        if c2 > c1 + 1 and not fields.get("Beneficiary Name"):
+            fields["Beneficiary Name"] = " ".join(rows[c1 + 1 : c2])
+        for j in range(c2 + 1, end_body):
+            compact = re.sub(r"\s+", "", rows[j])
+            if re.fullmatch(r"\d{8,14}", compact) and not re.fullmatch(r"[Oo0]?6000\d{7,10}", compact):
+                idx_bene_acct = j
+                fields.setdefault("Beneficiary Account Number", compact)
+                break
+    elif len(curr_indices) == 1:
+        c1 = curr_indices[0]
+        fields.setdefault("Transfer Currency", rows[c1].upper())
+        if c1 > 0:
+            amt_val = _parse_money(rows[c1 - 1])
+            if amt_val is not None and amt_val >= 1 and not _normalize_masked_account(rows[c1 - 1]):
+                idx_amt = c1 - 1
+                fields.setdefault("Transfer Amount", rows[idx_amt])
+        for j in range(c1 + 1, end_body):
+            compact = re.sub(r"\s+", "", rows[j])
+            if re.fullmatch(r"\d{8,14}", compact) and not re.fullmatch(r"[Oo0]?6000\d{7,10}", compact):
+                idx_bene_acct = j
+                fields.setdefault("Beneficiary Account Number", compact)
+                if j > c1 + 1 and not fields.get("Beneficiary Name"):
+                    fields["Beneficiary Name"] = " ".join(rows[c1 + 1 : j])
+                break
+
+    if idx_bene_acct is not None and idx_dt is not None and idx_dt > idx_bene_acct + 1:
+        narr = " ".join(rows[idx_bene_acct + 1 : idx_dt]).strip()
+        if narr:
+            existing_narr = fields.get("Beneficiary's Account Narration", "")
+            # Replace if missing or if left-clipped bucket merged Transaction Date/Time into Narration.
+            if not existing_narr or rows[idx_dt] in existing_narr:
+                fields["Beneficiary's Account Narration"] = narr
+
+    start_sender = (idx_ref + 1) if idx_ref is not None else 0
+    end_sender = idx_amt if idx_amt is not None else (curr_indices[0] if curr_indices else end_body)
+    idx_sender_acct = None
+    for j in range(start_sender, end_sender):
+        masked = _normalize_masked_account(rows[j])
+        if masked or re.fullmatch(r"\d{8,14}", re.sub(r"\s+", "", rows[j])):
+            idx_sender_acct = j
+            fields.setdefault("Sender's Account Number", masked or re.sub(r"\s+", "", rows[j]))
+            break
+    if idx_sender_acct is not None and end_sender > idx_sender_acct + 1:
+        sender_name = " ".join(rows[idx_sender_acct + 1 : end_sender]).strip()
+        if sender_name and not fields.get("Sender's Name"):
+            fields["Sender's Name"] = sender_name
+
+
 def _build_ereceipt_fields(lines) -> dict:
     buckets = _right_column_buckets(lines, _E_RECEIPT_LABELS, allow_left_clipped=True)
     fields = {k: " ".join(v) for k, v in buckets.items() if v}
+    _recover_clipped_combank_ereceipt_fields(lines, fields)
     if fields.get("Bank Reference Number"):
         norm = _normalize_combank_bank_reference(fields["Bank Reference Number"])
         if norm:
@@ -9558,6 +9755,132 @@ def _strip_camera_watermark_lines(lines):
     return cleaned
 
 
+def _is_inline_tx_successful_receipt(lines) -> bool:
+    """Dark/compact 'Transaction Successful' confirmation with inline colon rows (Amount / Transaction ID / Paid From / Sent to)."""
+    blob = " ".join(ln.text.lower() for ln in lines)
+    if "receipt details" in blob:
+        return False
+    has_success = bool(re.search(r"transact\w*\s+succes", blob))
+    has_amount = any(re.match(r"(?i)^\s*amount\s*[:：]", ln.text) for ln in lines)
+    has_txid = any(re.match(r"(?i)^\s*transaction\s*[i1l][d0]\s*[:：]", ln.text) for ln in lines)
+    has_paid_from = any(re.match(r"(?i)^\s*pa[il1]d\s+from\s*[:：]", ln.text) for ln in lines)
+    has_sent_to = any(re.match(r"(?i)^\s*sen[t]?\s*to\s*[:：]", ln.text) for ln in lines)
+    return has_success and has_amount and has_txid and (has_paid_from or has_sent_to)
+
+
+def _extract_inline_tx_successful_receipt(lines, include_lines: bool) -> RepaymentResult:
+    fields: dict = {"Status": "Transaction Successful"}
+    by_conf = sorted(lines, key=lambda ln: ln.confidence, reverse=True)
+
+    amount: Optional[float] = None
+    for ln in by_conf:
+        m = re.match(r"(?i)^\s*amount\s*[:：]\s*(.+)$", ln.text.strip())
+        if not m:
+            continue
+        val = _parse_money(m.group(1))
+        if val is not None and val > 0:
+            amount = val
+            fields["Amount"] = f"LKR {amount:,.2f}"
+            break
+
+    ref: Optional[str] = None
+    txid_cands = []
+    for ln in by_conf:
+        m = re.match(r"(?i)^\s*transaction\s*([i1l][d0])\s*[:：]\s*([A-Za-z0-9-]+)\s*$", ln.text.strip())
+        if not m:
+            continue
+        lbl_suffix, cand = m.group(1).lower(), m.group(2).strip()
+        score = (1 if cand.isdigit() else 0, 1 if lbl_suffix in {"id", "1d"} else 0, ln.confidence)
+        txid_cands.append((score, cand))
+    if txid_cands:
+        ref = max(txid_cands, key=lambda item: item[0])[1]
+        fields["Transaction ID"] = ref
+
+    paid_cands = []
+    for ln in by_conf:
+        m = re.match(r"(?i)^\s*(pa[il1]d)\s+from\s*[:：]\s*(.+)$", ln.text.strip())
+        if not m:
+            continue
+        verb, val = m.group(1).lower(), m.group(2).strip()
+        has_mask_char = bool(re.search(r"[*xX]", val))
+        score = (1 if has_mask_char else 0, 1 if verb == "paid" else 0, ln.confidence)
+        paid_cands.append((score, val))
+    payer_acct: Optional[str] = None
+    payer_name: Optional[str] = None
+    if paid_cands:
+        raw_paid = max(paid_cands, key=lambda item: item[0])[1]
+        m_name = re.search(r"\(([^)]+)\)\s*$", raw_paid)
+        if m_name:
+            payer_name = m_name.group(1).strip() or None
+            acct_part = raw_paid[:m_name.start()].strip()
+        else:
+            acct_part = raw_paid
+        acct_compact = re.sub(r"\s+", "", acct_part)
+        if re.fullmatch(r"[*xX]{2,}\d{3,6}", acct_compact):
+            payer_acct = acct_compact
+        else:
+            m_tail = re.fullmatch(r"[A-Za-z*+~]{1,5}(\d{4})", acct_compact)
+            if m_tail and (
+                "*" in acct_compact
+                or "+" in acct_compact
+                or any("*" in cand_val for _, cand_val in paid_cands)
+            ):
+                payer_acct = f"****{m_tail.group(1)}"
+            elif re.search(r"\d{4,}", acct_compact):
+                payer_acct = acct_compact
+        if payer_acct and payer_name:
+            fields["Paid From"] = f"{payer_acct} ({payer_name})"
+        elif payer_acct:
+            fields["Paid From"] = payer_acct
+        elif payer_name:
+            fields["Paid From"] = payer_name
+        if payer_acct:
+            fields["Payer Account No"] = payer_acct
+
+    payee_name: Optional[str] = None
+    payee_acct: Optional[str] = None
+    for ln in by_conf:
+        m = re.match(r"(?i)^\s*sen[t]?\s*to\s*[:：]\s*(.+)$", ln.text.strip())
+        if not m:
+            continue
+        raw_sent = m.group(1).strip()
+        fields["Sent to"] = raw_sent
+        m_split = re.match(r"^(.*?)\s*[-–]\s*(\d{8,16})\s*$", raw_sent)
+        if m_split:
+            raw_name, payee_acct = m_split.group(1).strip(), m_split.group(2).strip()
+        else:
+            payee_acct = _account_token(raw_sent)
+            raw_name = re.sub(r"\d{8,16}", "", raw_sent).strip(" -–")
+        if raw_name:
+            payee_name = "Lak Artha (Pvt) Ltd" if _looks_like_lak_artha_name(raw_name) else raw_name
+            fields["Beneficiary Name"] = payee_name
+        if payee_acct:
+            fields["Beneficiary Account Number"] = payee_acct
+            fields["Account Number"] = payee_acct
+        break
+
+    dt: Optional[str] = None
+    for ln in by_conf:
+        txt = ln.text.strip()
+        if re.match(r"(?i)^\s*(?:amount|transaction|pa[il1]d|sen[t]?\s*to)\b", txt):
+            continue
+        parsed = _parse_datetime(txt)
+        if parsed:
+            dt = parsed
+            break
+
+    bank = _detect_bank(lines) or ""
+    payer = PartyOut(name=payer_name, account=payer_acct)
+    payer.account_prefix, payer.account_last4 = _derive_account_parts(payer.account)
+    payee = PartyOut(name=payee_name, account=payee_acct)
+    payee.account_prefix, payee.account_last4 = _derive_account_parts(payee.account)
+    return _receipt_result(
+        lines, fields, bank=bank, payer=payer, payee=payee,
+        amount=amount, fee=None, total=amount, dt=dt,
+        reference=ref, remarks=None, include_lines=include_lines,
+    )
+
+
 def extract(lines, include_lines: bool = False) -> RepaymentResult:
     warnings: List[str] = []
     lines = _strip_camera_watermark_lines(lines)
@@ -9576,6 +9899,8 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
         return _extract_seylan_mobile_receipt(lines, include_lines)
     if _is_receipt_details_transfer(lines):
         return _extract_receipt_details_transfer(lines, include_lines)
+    if _is_inline_tx_successful_receipt(lines):
+        return _extract_inline_tx_successful_receipt(lines, include_lines)
     if _is_ipay_paid_card(lines):
         return _extract_ipay_paid_card(lines, include_lines)
     if _is_nsb_pay_receipt(lines):

@@ -7388,3 +7388,101 @@ def test_seylan_transfer_voucher_rotation_and_extraction():
     assert r.fields["Remarks"] == "REV CASH EXCESS ON 22/12/2026"
 
 
+def test_combank_ereceipt_heavily_clipped_left_labels_recovers_right_column():
+    """Transfer within ComBank 左侧标签被大幅裁掉（仅剩 ber/Currency/umber/Narration）时，应从右列恢复全部字段且 Narration 不吞入时间。"""
+    lines = [
+        _lr("Transfer within ComBank", 88, 862, 1081, 933, 0.999),
+        _lr("0600090647633", 635, 1058, 1085, 1117, 0.976),
+        _lr("O600090647633", 631, 1062, 1085, 1117, 0.956),
+        _lr("ber", 0, 1154, 84, 1221, 0.991),
+        _lr("80+++++*74", 623, 1146, 932, 1217, 0.945),
+        _lr("80******74", 627, 1142, 932, 1212, 0.921),
+        _lr("MS GNEI ZAHEEDA SALLY", 635, 1238, 1282, 1296, 0.937),
+        _lr("5,000.00", 627, 1321, 876, 1392, 0.987),
+        _lr("LKR", 627, 1421, 743, 1483, 0.996),
+        _lr("LAK ARTHA SERVICES (PVT) LTD", 635, 1504, 1454, 1562, 0.917),
+        _lr("Currency", 0, 1591, 238, 1672, 0.954),
+        _lr("LKR", 627, 1592, 743, 1658, 0.997),
+        _lr("umber", 0, 1683, 181, 1758, 0.994),
+        _lr("1001096962", 635, 1675, 984, 1746, 0.997),
+        _lr("Z969601001", 639, 1683, 976, 1742, 0.954),
+        _lr("Narration", 4, 1771, 257, 1829, 0.988),
+        _lr("commercial bank", 634, 1749, 1086, 1830, 0.967),
+        _lr("23/12/2026 05:05 PM", 638, 1829, 1226, 1909, 0.993),
+        _lr("23-12-26", 639, 1921, 888, 1992, 0.981),
+        _lr("Completed", 638, 2000, 931, 2075, 0.994),
+        _lr("Page 1 of 1", 1522, 2197, 1765, 2255, 0.807),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.doc_type == "e_receipt"
+    assert r.bank == "commercial_bank"
+    assert r.status == "success"
+    assert r.amount == 5000.0
+    assert r.datetime == "2026-12-23T17:05:00"
+    assert r.payer.name == "MS GNEI ZAHEEDA SALLY"
+    assert r.payer.account == "80******74"
+    assert r.payee.name == "Lak Artha (Pvt) Ltd"
+    assert r.payee.account == "1001096962"
+    assert r.references.bank_reference_number == "O600090647633"
+    assert r.references.remarks == "commercial bank"
+    assert r.fields["Bank Reference Number"] == "O600090647633"
+    assert r.fields["Payment Reference"] == "O600090647633"
+    assert r.fields["Transfer Amount"] == "5,000.00"
+    assert r.fields["Beneficiary Account Number"] == "1001096962"
+    assert r.fields["Beneficiary's Account Narration"] == "commercial bank"
+    assert r.fields["Transaction Date/Time"] == "2026-12-23 17:05:00"
+    assert r.fields["Status"] == "Completed"
+    assert r.fields["Remarks"] == "commercial bank"
+
+
+def test_inline_transaction_successful_receipt_extracts_all_fields():
+    """内联冒号版 Transaction Successful 凭证（Amount / Transaction ID / Paid From / Sent to / 时间-日期）应完整提取。"""
+    clean_lines = [
+        _lr("Transaction Successful", 188, 1011, 858, 1071, 0.99),
+        _lr("Amount : 17000.00", 254, 1213, 794, 1266, 0.98),
+        _lr("Transaction ID : 1654089341", 232, 1313, 810, 1369, 0.98),
+        _lr("Paid From : ****7181 (neluma )", 188, 1406, 858, 1469, 0.98),
+        _lr("Sent to : lak artha services - 1001096962", 18, 1513, 1044, 1582, 0.98),
+        _lr("01.28 PM - 23.12.2026", 292, 1617, 757, 1676, 0.98),
+    ]
+    r_clean = extract(clean_lines)
+    assert r_clean.success is True
+    assert r_clean.status == "success"
+    assert r_clean.amount == 17000.0
+    assert r_clean.datetime == "2026-12-23T13:28:00"
+    assert r_clean.payer.account == "****7181"
+    assert r_clean.payer.name == "neluma"
+    assert r_clean.payee.name == "Lak Artha (Pvt) Ltd"
+    assert r_clean.payee.account == "1001096962"
+    assert r_clean.fields["Amount"] == "LKR 17,000.00"
+    assert r_clean.fields["Transaction ID"] == "1654089341"
+    assert r_clean.fields["Payment Reference"] == "1654089341"
+    assert r_clean.fields["Paid From"] == "****7181 (neluma)"
+    assert r_clean.fields["Beneficiary Name"] == "Lak Artha (Pvt) Ltd"
+    assert r_clean.fields["Beneficiary Account Number"] == "1001096962"
+    assert r_clean.fields["Date & Time"] == "2026-12-23 13:28:00"
+
+    noisy_lines = [
+        _lr("Transaction Successful", 188, 1011, 858, 1071, 0.987),
+        _lr("Amount:17000.00", 247, 1207, 798, 1271, 0.981),
+        _lr("Transaction 1D:1654089341", 232, 1313, 810, 1369, 0.921),
+        _lr("Transaction i0 : 16540s9341", 236, 1315, 810, 1367, 0.913),
+        _lr("Pald From:t7181 (neluma)", 184, 1402, 861, 1471, 0.838),
+        _lr("Paid From:t*w7181 (neluma)", 188, 1406, 858, 1469, 0.829),
+        _lr("Sent to:lak artha services-1001096962", 18, 1513, 1044, 1582, 0.951),
+        _lr("01.28FM-2%.12.2026", 292, 1617, 757, 1676, 0.952),
+    ]
+    r_noisy = extract(noisy_lines)
+    assert r_noisy.success is True
+    assert r_noisy.amount == 17000.0
+    assert r_noisy.datetime is None
+    assert r_noisy.payer.account == "****7181"
+    assert r_noisy.payer.name == "neluma"
+    assert r_noisy.payee.account == "1001096962"
+    assert r_noisy.fields["Transaction ID"] == "1654089341"
+    assert r_noisy.fields["Paid From"] == "****7181 (neluma)"
+    assert r_noisy.fields["Beneficiary Account Number"] == "1001096962"
+
+
+

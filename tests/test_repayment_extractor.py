@@ -7522,5 +7522,51 @@ def test_sinhala_combank_digital_with_sampath_beneficiary_extracts_bank_name_rem
     assert r.fields["Date & Time"] == "2026-12-24 11:05:00"
 
 
+def test_seylan_paper_deposit_slip_with_account_holder_ocr_typos_is_unsupported():
+    from repayment_slip_ocr.main import _is_unsupported_paper_deposit_form
+
+    lines = [
+        _lr("SEYLAN", 1736, 411, 1806, 588, 0.99),
+        _lr("Deposit Slip", 1721, 1995, 1791, 2296, 0.98),
+        _lr("Narne of Account Hoider", 1600, 700, 1650, 1100, 0.92),
+        _lr("200X", 975, 1518, 1022, 1616, 0.97),
+        _lr("100X", 900, 1518, 946, 1614, 0.96),
+        _lr("2026-12-2", 400, 1000, 440, 1200, 0.90),
+    ]
+    assert _is_unsupported_paper_deposit_form(lines) is True
+
+
+def test_recognize_impl_rejects_paper_deposit_form_revealed_after_cdm_crops(monkeypatch):
+    import numpy as np
+    from repayment_slip_ocr import main
+
+    class FakeEngine:
+        calls = 0
+
+        def recognize(self, image):
+            self.calls += 1
+            if self.calls == 1:
+                # Primary pass: only partial CDM-like lines, not enough for paper form detection
+                return [
+                    _lr("Deposit Slip", 10, 10, 100, 40, 0.98),
+                    _lr("200X", 10, 50, 60, 80, 0.97),
+                    _lr("2026-12-02", 10, 90, 120, 120, 0.95),
+                ]
+            # Subsequent crop pass reveals the second paper-form feature
+            return [
+                _lr("Name of Account Holder", 10, 130, 220, 160, 0.95),
+                _lr("100X", 10, 170, 60, 200, 0.96),
+            ]
+
+    monkeypatch.setattr(main, "_engine", FakeEngine())
+    monkeypatch.setattr(main, "load_image", lambda buf: np.zeros((200, 200, 3), dtype=np.uint8))
+    monkeypatch.setattr(main, "build_variants", lambda *args, **kwargs: [
+        {"name": "color_raw", "img": np.zeros((200, 200, 3), dtype=np.uint8)},
+    ])
+
+    assert main._recognize_impl(b"image", include_lines=False) == {"success": False}
+
+
+
 
 

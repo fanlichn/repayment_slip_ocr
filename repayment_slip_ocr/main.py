@@ -1725,7 +1725,10 @@ def _is_unsupported_paper_deposit_form(lines: List[OcrLine]) -> bool:
     has_funds_purpose = any("purposeandsourceoffunds" in text for text in normalized)
     has_signature = any("depositorssignature" in text for text in normalized)
     form_features = (
-        any("nameofaccountholder" in text for text in normalized),
+        any(
+            re.search(r"(?:name|narne|nane)[oa]facc[o0]unth[o0][ilc]der", text)
+            for text in normalized
+        ),
         any("chequeno" in text or "checkno" in text for text in normalized),
         has_denom_grid,
         has_depositor,
@@ -2369,6 +2372,9 @@ def _recognize_impl(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
         result = _extract_timed(
             unique, include_lines=True, pass_name="include_lines_final"
         )
+
+    if _is_unsupported_paper_deposit_form(unique):
+        return {"success": False}
 
     result.elapsed_ms = (time.perf_counter() - t0) * 1000
     with stage("result_assembly"):

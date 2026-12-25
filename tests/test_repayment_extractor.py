@@ -7567,6 +7567,55 @@ def test_recognize_impl_rejects_paper_deposit_form_revealed_after_cdm_crops(monk
     assert main._recognize_impl(b"image", include_lines=False) == {"success": False}
 
 
+def test_peoples_pay_sinhala_wrapped_datetime_extracts_full_time_and_trace_no():
+    """僧伽罗语 People's Pay 大字号把日期与时间拆成上下两行（2026/12/24 + 11:39:29）且总额拆成 3 行时，
+    仍应完整提取 Date & Time (2026-12-24 11:39:29) 与下方的 16 位 Trace No。"""
+    lines = [
+        _lr("PEOPLE'S", 539, 152, 919, 233, 0.99),
+        _lr("BANK", 528, 208, 738, 306, 1.00),
+        _lr("People's Bank", 756, 1028, 1093, 1105, 1.00),
+        _lr("148200*******78", 694, 1128, 1092, 1195, 1.00),
+        _lr("LKR", 975, 1233, 1083, 1290, 1.00),
+        _lr("SGN JAYARATHNA", 642, 1324, 1092, 1386, 0.99),
+        _lr("Lak Alart", 841, 1708, 1093, 1791, 1.00),
+        _lr("Commercial Bank PLC", 562, 1819, 1083, 1881, 1.00),
+        _lr("1001096962", 751, 1904, 1084, 1981, 1.00),
+        _lr("9cC(LKR)", 117, 2176, 478, 2257, 0.86),
+        _lr("1,000.00", 862, 2176, 1083, 2243, 1.00),
+        _lr("G(LKR)", 109, 2556, 507, 2648, 0.80),
+        _lr("25.00", 938, 2576, 1083, 2643, 1.00),
+        _lr("1,02", 970, 2676, 1078, 2733, 1.00),
+        _lr("yGqC (LKR) 5.0", 122, 2723, 1083, 2795, 0.76),
+        _lr("0", 1041, 2800, 1083, 2847, 0.99),
+        _lr("Eocs a cSea", 122, 3062, 605, 3128, 0.56),
+        _lr("2026/12/24", 784, 3027, 1079, 3105, 1.00),
+        _lr("11:39:29", 860, 3099, 1074, 3167, 1.00),
+        _lr("GcSg qoWcS", 117, 3357, 502, 3423, 0.74),
+        _lr("2026122400110460", 582, 3347, 1074, 3424, 1.00),
+        _lr("csDas - cs8o qsa616", 108, 3604, 896, 3695, 0.76),
+        _lr("www.peoplespay.lk", 352, 4266, 816, 4338, 1.00),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "peoples_bank"
+    assert r.payer.name == "SGN JAYARATHNA"
+    assert r.payer.account == "148200*******78"
+    assert r.payee.name == "Lak Alart"
+    assert r.payee.account == "1001096962"
+    assert r.amount == 1000.0
+    assert r.fee == 25.0
+    assert r.total_debit == 1025.0
+    assert r.datetime == "2026-12-24T11:39:29"
+    assert r.trace_no == "2026122400110460"
+    assert r.fields["Amount (LKR)"] == "1,000.00"
+    assert r.fields["Fee Amount (LKR)"] == "25.00"
+    assert r.fields["Total debit amount (LKR)"] == "1,025.00"
+    assert r.fields["Date & Time"] == "2026-12-24 11:39:29"
+    assert r.fields["Trace No"] == "2026122400110460"
+    assert "Remarks" not in r.fields
+
+
+
 
 
 

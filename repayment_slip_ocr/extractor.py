@@ -1630,6 +1630,47 @@ def _parse_datetime(s: str) -> Optional[str]:
     return None
 
 
+def _find_stacked_datetime(lines) -> Optional[tuple[str, float]]:
+    """识别同列上下两行拆分的日期+时间（如大字号折行成 "2026/12/24" 与下一行 "11:39:29"）。"""
+    ordered = _sorted_by_y(lines)
+    for idx, ln_d in enumerate(ordered):
+        d_txt = ln_d.text.strip().strip(",， ")
+        if not re.fullmatch(
+            r"\d{4}[./-]\d{1,2}[./-]\d{1,2}|\d{1,2}[./-]\d{1,2}[./-]\d{4}",
+            d_txt,
+        ):
+            continue
+        if not _parse_datetime(d_txt):
+            continue
+        cy_d = _line_center_y(ln_d.box)
+        h_d = max(16.0, max(p[1] for p in ln_d.box) - min(p[1] for p in ln_d.box))
+        d_x0 = min(p[0] for p in ln_d.box)
+        d_x1 = max(p[0] for p in ln_d.box)
+        max_dy = max(120.0, 2.6 * h_d)
+        for ln_t in ordered[idx + 1 :]:
+            cy_t = _line_center_y(ln_t.box)
+            dy = cy_t - cy_d
+            if dy < 6.0:
+                continue
+            if dy > max_dy:
+                break
+            t_txt = ln_t.text.strip()
+            if not re.fullmatch(
+                r"([01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:\s*(?:[AaPp][Mm]))?",
+                t_txt,
+            ):
+                continue
+            t_x0 = min(p[0] for p in ln_t.box)
+            t_x1 = max(p[0] for p in ln_t.box)
+            overlap_x = min(d_x1, t_x1) - max(d_x0, t_x0)
+            if overlap_x < 20.0 and abs(d_x1 - t_x1) > 40.0:
+                continue
+            parsed = _parse_datetime(f"{d_txt} {t_txt}")
+            if parsed and not parsed.endswith("T00:00:00"):
+                return parsed, cy_t
+    return None
+
+
 def _find_datetime(lines) -> Optional[str]:
     if _is_cash_credit_slip(lines):
         # Machine print can lose all date separators and the separator before
@@ -1715,6 +1756,10 @@ def _find_datetime(lines) -> Optional[str]:
                     combined = _parse_datetime(f"{dm.group(0)} {t}")
                     if combined:
                         return combined
+
+    stacked_dt = _find_stacked_datetime(lines)
+    if stacked_dt:
+        return stacked_dt[0]
 
     # 兜底：纯日期（同样先 4 位年，避免从 2026/10/30 里截出 26/10/30）
     for ln in lines:
@@ -3065,8 +3110,27 @@ def _extract_peoples_pay_positional(lines) -> tuple[PartyOut, PartyOut, dict]:
         if re.search(r"\d{1,2}:\d{2}", ln.text)
         and _parse_datetime(ln.text.strip())
     ]
+    stacked_dt = None if date_lines else _find_stacked_datetime(ordered)
+    date_y = None
     if date_lines:
         date_y = max(_line_center_y(ln.box) for ln in date_lines)
+    elif stacked_dt:
+        fields["Date & Time"] = stacked_dt[0].replace("T", " ")
+        date_y = stacked_dt[1]
+    else:
+        last_money_y = picked[-1][0] if picked else 0.0
+        pure_dates = [
+            ln for ln in ordered
+            if _line_center_y(ln.box) > last_money_y
+            and re.fullmatch(
+                r"\d{4}[./-]\d{1,2}[./-]\d{1,2}|\d{1,2}[./-]\d{1,2}[./-]\d{4}",
+                ln.text.strip(),
+            )
+            and _parse_datetime(ln.text.strip())
+        ]
+        if pure_dates:
+            date_y = max(_line_center_y(ln.box) for ln in pure_dates)
+    if date_y is not None:
         traces = {
             match.group()
             for ln in ordered if _line_center_y(ln.box) > date_y
@@ -5750,6 +5814,12 @@ def _build_peoples_pay_fields(lines, payer, payee) -> dict:
             fields.setdefault(k, v)
             if k == "Payer Bank" and fields.get("Payer Bank", "").upper() in {"PLC", "BANK", "LTD"}:
                 fields["Payer Bank"] = v
+
+    cur_dt = fields.get("Date & Time")
+    if not cur_dt or not re.search(r"\d{1,2}:\d{2}", str(cur_dt)):
+        stacked_dt = _find_stacked_datetime(lines)
+        if stacked_dt:
+            fields["Date & Time"] = stacked_dt[0].replace("T", " ")
 
     if fields.get("Account Currency", "").strip().upper() == "LRR":
         fields["Account Currency"] = "LKR"

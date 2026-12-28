@@ -38,6 +38,7 @@ from app.stage_timing import (
 
 from .extractor import (
     _is_frimi_transaction_summary,
+    _is_peoples_bank_email,
     _is_tall_box,
     _is_ntb_description_code,
     _is_ntb_ocr_junk_token,
@@ -1968,6 +1969,45 @@ def _combank_cardless_status_windows(lines: List[OcrLine], image_width: int, ima
     return [(left, max(0, center - half), image_width * 0.92, min(image_height, center + half))]
 
 
+def _peoples_email_needs_table_crop(result, lines: List[OcrLine]) -> bool:
+    if result.bank != "peoples_bank" or not _is_peoples_bank_email(lines):
+        return False
+    fields = result.fields or {}
+    bank_name = str(fields.get("Beneficiary Bank Name") or "").strip()
+    bank_truncated = bool(bank_name) and (
+        bank_name.lower().startswith("th ") or not re.search(r"(?i)\b(?:bank|plc)\b", bank_name)
+    )
+    return (
+        not fields.get("Transfer Amount")
+        or not fields.get("Total Debit Amount")
+        or not fields.get("Reference No.")
+        or not fields.get("To Account No.")
+        or not bank_name
+        or bank_truncated
+        or not fields.get("Beneficiary Branch Name")
+    )
+
+
+def _peoples_email_table_crop(img: np.ndarray, lines: List[OcrLine]):
+    h, w = img.shape[:2]
+    table_boxes = [
+        ln.box for ln in lines
+        if ln.box and re.search(
+            r"(?i)instruction|transfer|reference|account|amount|charges|exchange|beneficiary|payment|remark|lankapay|cefts",
+            ln.text,
+        )
+    ]
+    if not table_boxes:
+        return None
+    y0 = max(0, int(min(p[1] for box in table_boxes for p in box) - 180))
+    y1 = min(h, int(max(p[1] for box in table_boxes for p in box) + 180))
+    x0 = max(0, int(min(p[0] for box in table_boxes for p in box) - 80))
+    x1 = min(w, int(max(p[0] for box in table_boxes for p in box) + 350))
+    if y1 - y0 < 100 or x1 - x0 < 150:
+        return None
+    return img[y0:y1, x0:x1], float(y0), float(x0)
+
+
 def _recognize_impl(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
     settings = get_settings()
     if len(buf) > settings.max_upload_bytes:
@@ -2137,6 +2177,24 @@ def _recognize_impl(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
                 if (candidate.fields or {}).get("From account"):
                     unique, result = probe, candidate
                     break
+    if _peoples_email_needs_table_crop(result, unique):
+        source = _variant_img(variants, "color_raw")
+        if source is not None:
+            cropped = _peoples_email_table_crop(source, unique)
+            if cropped is not None:
+                crop_img, y0, x0 = cropped
+                with stage("ocr_peoples_email_table"):
+                    raw_extra = _engine.recognize(crop_img)
+                extra = _offset_ocr_lines(raw_extra, dy=y0, dx=x0)
+                if extra:
+                    probe = dedup_lines(unique + extra)
+                    candidate = _extract_timed(
+                        probe,
+                        include_lines=include_lines,
+                        pass_name="peoples_email_table",
+                    )
+                    if len(candidate.fields or {}) >= len(result.fields or {}):
+                        unique, result = probe, candidate
     account_conflict = (
         _cdm_conflicting_account_row(unique)
         if result.bank == "commercial_bank" and _is_cdm_result(result)

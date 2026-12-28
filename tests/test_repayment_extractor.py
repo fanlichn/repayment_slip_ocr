@@ -7615,6 +7615,213 @@ def test_peoples_pay_sinhala_wrapped_datetime_extracts_full_time_and_trace_no():
     assert "Remarks" not in r.fields
 
 
+def test_boc_mobile_txn_details_top_half_without_bank_or_fees():
+    """上半截 BOC 手机 Transaction Details（底部 Bank of Ceylon / Fees & Charges 被滑出屏幕）
+    仍应识别为 boc 并完整提取顶部金额、收付款账号/银行/姓名。"""
+    lines = [
+        _lr("Transaction Details", 471, 424, 760, 451, 0.99),
+        _lr("LKR 2,000.00", 477, 586, 748, 627, 0.93),
+        _lr("Receiver's Account No 000911004008", 365, 708, 837, 731, 0.93),
+        _lr("Receiver's Bank", 359, 823, 555, 849, 0.97),
+        _lr("Sampath Bank", 660, 824, 845, 851, 1.00),
+        _lr("Receiver's Name", 352, 943, 561, 969, 0.97),
+        _lr("lak cash", 742, 941, 848, 968, 0.97),
+        _lr("Sender's Account No", 344, 1068, 609, 1095, 0.96),
+        _lr("*****3091", 736, 1058, 855, 1096, 0.99),
+        _lr("Sender's Name", 339, 1199, 537, 1225, 0.96),
+        _lr("MRS A PK LAKMALI", 581, 1197, 856, 1224, 0.91),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "boc"
+    assert r.amount == 2000.0
+    assert r.fields["Transfer Amount"] == "LKR 2,000.00"
+    assert r.fields["Receiver's Account No"] == "000911004008"
+    assert r.fields["Receiver's Bank"] == "Sampath Bank"
+    assert r.fields["Receiver's Name"] == "lak cash"
+    assert r.fields["Sender's Account No"] == "*****3091"
+    assert r.fields["Sender's Name"] == "MRS A PK LAKMALI"
+    assert r.payee.account == "000911004008"
+    assert r.payee.bank == "Sampath Bank"
+    assert r.payee.name == "lak cash"
+    assert r.payer.account == "*****3091"
+    assert r.payer.bank == "Bank of Ceylon"
+
+
+def test_initiate_repayment_app_pages_rejected():
+    """新版还款 App「Initiate repayment」英/僧伽罗语界面不是银行凭证，应返回 success=false。"""
+    en_lines = [
+        _lr("Initiate repayment", 300, 80, 650, 120, 0.99),
+        _lr("Total due", 120, 180, 300, 210, 0.99),
+        _lr("LKR 3,000.00", 120, 230, 480, 290, 0.99),
+        _lr("Due 30-12-2026", 120, 310, 320, 340, 0.99),
+        _lr("Enter this code in the bank transfer Remarks / Reference /", 100, 500, 900, 530, 0.98),
+        _lr("Repayment screenshot", 300, 700, 700, 740, 0.99),
+        _lr("Tap to choose a photo.", 350, 760, 650, 790, 0.99),
+        _lr("Submit for review", 350, 1100, 650, 1140, 0.99),
+    ]
+    r_en = extract(en_lines)
+    assert r_en.doc_type == "unknown"
+    assert r_en.success is False
+    assert any("不是银行交易凭证" in w for w in r_en.warnings)
+
+    si_lines = [
+        _lr("LKR 3,000.00", 120, 230, 480, 290, 0.99),
+        _lr("S 84 A J X", 120, 420, 340, 460, 0.99),
+        _lr("Remarks / Reference / Description / Receiver", 200, 500, 880, 540, 0.98),
+        _lr("31-12-2026", 300, 310, 480, 340, 0.98),
+    ]
+    r_si = extract(si_lines)
+    assert r_si.doc_type == "unknown"
+    assert r_si.success is False
+    assert any("不是银行交易凭证" in w for w in r_si.warnings)
+
+
+def test_fintrex_fund_transfer_receipt_extracts_all_fields():
+    """Fintrex Finance 电子转账回执应识别为 fintrex 并完整提取金额、手续费、参考号与收付款方字段。"""
+    lines = [
+        _lr("FINTREX", 170, 753, 415, 803, 1.00),
+        _lr("finance", 274, 803, 421, 847, 0.99),
+        _lr("FUND TRANSFER", 839, 695, 1168, 731, 1.00),
+        _lr("Receipt #9551", 874, 783, 1165, 831, 1.00),
+        _lr("Amount", 29, 956, 176, 1000, 1.00),
+        _lr("LKR 5,500.00", 923, 953, 1171, 1000, 1.00),
+        _lr("Transaction Date & Time", 32, 1050, 459, 1089, 1.00),
+        _lr("27-12-2026 18:04", 860, 1050, 1168, 1089, 1.00),
+        _lr("Charges & Fee", 35, 1145, 291, 1183, 1.00),
+        _lr("LKR 25.00", 978, 1142, 1171, 1189, 1.00),
+        _lr("Remarks", 26, 1233, 193, 1281, 1.00),
+        _lr("ruwan", 1055, 1233, 1172, 1281, 1.00),
+        _lr("Transaction Status", 32, 1331, 355, 1370, 1.00),
+        _lr("SUCCESS", 975, 1325, 1168, 1372, 1.00),
+        _lr("Beneficiary A/C Number", 32, 1461, 444, 1500, 1.00),
+        _lr("1001096962", 952, 1461, 1168, 1500, 1.00),
+        _lr("Beneficiary Name", 32, 1553, 338, 1592, 1.00),
+        _lr("lak artha service", 877, 1550, 1162, 1589, 0.98),
+        _lr("Beneficiary Bank", 32, 1647, 326, 1686, 1.00),
+        _lr("Commercial Bank Of Ceylon PLC", 594, 1647, 1162, 1684, 1.00),
+        _lr("Sender A/C Number", 32, 1772, 375, 1811, 1.00),
+        _lr("**20", 1085, 1775, 1168, 1817, 1.00),
+        _lr("Sender's Name", 32, 1870, 297, 1909, 1.00),
+        _lr("ruwan", 1056, 1872, 1171, 1911, 1.00),
+        _lr("Sender's Bank", 32, 1964, 283, 2003, 1.00),
+        _lr("Fintrex", 1040, 1955, 1175, 2009, 1.00),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "fintrex"
+    assert r.status == "success"
+    assert r.amount == 5500.0
+    assert r.fee == 25.0
+    assert r.total_debit == 5525.0
+    assert r.datetime == "2026-12-27T18:04:00"
+    assert r.payer.name == "ruwan"
+    assert r.payer.account == "**20"
+    assert r.payer.bank == "Fintrex"
+    assert r.payee.name == "Lak Artha (Pvt) Ltd"
+    assert r.payee.account == "1001096962"
+    assert r.payee.bank == "Commercial Bank Of Ceylon PLC"
+    assert r.references.bank_reference_number == "9551"
+    assert r.references.remarks == "ruwan"
+    assert r.fields["Amount"] == "LKR 5,500.00"
+    assert r.fields["Charges & Fee"] == "LKR 25.00"
+    assert r.fields["Transaction Status"] == "SUCCESS"
+    assert r.fields["Beneficiary A/C Number"] == "1001096962"
+    assert r.fields["Payment Reference"] == "9551"
+
+
+def test_peoples_bank_email_ocr_typos_and_conflicting_amounts():
+    """People's Bank 邮件回执暗色翻拍出现标签拆分错字及冲突金额候选时，仍应命中并用加和一致性选出正确金额。"""
+    lines = [
+        _lr("Thetollowing tnterbank Tanster is successful", 85, 750, 920, 810, 0.86),
+        _lr("mstruction", 101, 980, 293, 1022, 0.93),
+        _lr("Date", 107, 1033, 184, 1067, 0.74),
+        _lr("2026-12-2717:06", 347, 965, 682, 1025, 0.90),
+        _lr("enster", 143, 1084, 258, 1126, 0.95),
+        _lr("sfe", 193, 1088, 250, 1118, 0.84),
+        _lr("Date", 107, 1135, 189, 1169, 0.85),
+        _lr("2026-12-2717:06", 351, 1080, 687, 1130, 0.92),
+        _lr("Reference", 107, 1190, 287, 1232, 0.94),
+        _lr("No", 107, 1241, 168, 1275, 0.79),
+        _lr("2612272649888843", 347, 1200, 723, 1256, 0.95),
+        _lr("From", 106, 1295, 211, 1344, 0.98),
+        _lr("AccountND", 101, 1335, 325, 1380, 0.89),
+        _lr("7*787", 355, 1293, 506, 1342, 0.68),
+        _lr("ToAccount", 105, 1405, 300, 1445, 0.95),
+        _lr("No.", 111, 1458, 168, 1492, 0.75),
+        _lr("0008", 363, 1405, 518, 1450, 0.70),
+        _lr("Trensfer", 111, 1513, 266, 1560, 0.88),
+        _lr("Amount", 105, 1558, 264, 1605, 0.97),
+        _lr("LKR71400.00", 376, 1510, 649, 1558, 0.86),
+        _lr("LKR11400.00", 363, 1508, 653, 1556, 0.85),
+        _lr("Charges", 111, 1624, 270, 1670, 0.98),
+        _lr("LKR25.00", 363, 1595, 588, 1650, 0.93),
+        _lr("TotalDeblt", 114, 1682, 322, 1726, 0.93),
+        _lr("Total Dabn", 102, 1678, 326, 1724, 0.74),
+        _lr("Amount", 115, 1738, 270, 1781, 0.99),
+        _lr("LKR11425.00", 372, 1688, 661, 1733, 0.94),
+        _lr("LKR1425.00", 368, 1686, 661, 1731, 0.93),
+        _lr("Exchange", 111, 1802, 307, 1849, 0.96),
+        _lr("Rate", 111, 1853, 213, 1900, 0.99),
+        _lr("1.0000000", 371, 1800, 608, 1850, 0.92),
+        _lr("Beneficiary", 110, 1917, 331, 1964, 0.96),
+        _lr("Name", 109, 1968, 236, 2010, 0.98),
+        _lr("LAKARTHA", 388, 1920, 630, 1960, 0.99),
+        _lr("Pal", 123, 2044, 184, 2074, 0.79),
+        _lr("ment", 195, 2037, 292, 2074, 0.98),
+        _lr("Mode", 119, 2082, 238, 2129, 0.98),
+        _lr(":LANKAPAY-", 380, 2000, 641, 2058, 0.94),
+        _lr("ONLINE", 393, 2066, 549, 2108, 0.99),
+        _lr("Beneficiary", 118, 2151, 336, 2198, 0.96),
+        _lr("BankName", 118, 2200, 310, 2242, 0.96),
+        _lr("-Sampath Bank PLC", 380, 2140, 773, 2186, 0.91),
+        _lr("Beneficiary", 127, 2274, 340, 2316, 0.94),
+        _lr("Branch", 127, 2325, 262, 2372, 0.99),
+        _lr("lame", 156, 2384, 246, 2418, 0.96),
+        _lr(":Nawam Mawatha", 380, 2320, 720, 2370, 0.93),
+        _lr("Remark", 122, 2446, 284, 2492, 0.94),
+        _lr("851314709V", 396, 2415, 669, 2472, 0.92),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "peoples_bank"
+    assert r.amount == 11400.0
+    assert r.fee == 25.0
+    assert r.total_debit == 11425.0
+    assert r.datetime == "2026-12-27T17:06:00"
+    assert r.payee.name == "LAKARTHA"
+    assert r.payee.account == "0008"
+    assert r.payee.bank == "Sampath Bank PLC"
+    assert r.payer.account == "7*787"
+    assert r.fields["Reference No."] == "2612272649888843"
+    assert r.fields["Beneficiary Bank Name"] == "Sampath Bank PLC"
+    assert r.fields["Beneficiary Branch Name"] == "Nawam Mawatha"
+    assert r.fields["Remarks"] == "851314709V"
+    assert "Amount" not in r.fields
+    assert "Bank Name" not in r.fields
+
+
+def test_bank_sms_alert_unsorted_lines_and_letter_o_in_amount():
+    """银行短信通知的 OCR 行按置信度乱序排列、且金额数字 0 被识别成字母 O 时，仍应准确抽取金额与银行。"""
+    lines = [
+        _lr("LANKAPAY - ONLINE Transfer of", 168, 110, 1703, 192, 0.99),
+        _lr("2026-12-27 12:43 Ref", 167, 437, 1172, 525, 0.99),
+        _lr("2612272647953561 is successful.", 167, 607, 1701, 682, 0.98),
+        _lr("CallCentre 1961", 170, 772, 882, 847, 0.98),
+        _lr("LKR 66OO.OO to A/C 1**962 on", 162, 256, 1632, 371, 0.94),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "peoples_bank"
+    assert r.amount == 6600.0
+    assert r.fields["Amount"] == "LKR 6,600.00"
+    assert r.payee.account == "1**962"
+    assert r.datetime == "2026-12-27T12:43:00"
+    assert r.fields["Payment Reference"] == "2612272647953561"
+    assert r.fields["Status"] == "Successful"
+
+
+
 
 
 

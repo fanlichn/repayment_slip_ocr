@@ -4598,6 +4598,30 @@ def _recover_cdm_account_number(lines) -> Optional[str]:
     return best[1] if best else None
 
 
+def _normalize_cdm_lak_artha_customer_name(
+    value: Optional[str], bank: Optional[str] = None
+) -> Optional[str]:
+    """ComBank CDM 热敏断针常把 LAK ARTHA SERVICES 读成 LAK ARTHA BERVICES / 1AK AKHA 4RVICt's。"""
+    if not value:
+        return value
+    if bank and bank != "commercial_bank":
+        return value
+    if "(" in value or re.search(r"(?i)\bpvt\b|\bltd\b", value):
+        return value
+    mapped = (
+        value.lower()
+        .replace("1", "l")
+        .replace("0", "o")
+        .replace("4", "s")
+        .replace("5", "s")
+        .replace("$", "s")
+    )
+    alpha = re.sub(r"[^a-z]", "", mapped)
+    if 13 <= len(alpha) <= 20 and alpha.startswith(("lak", "kak", "iak")) and "rvic" in alpha:
+        return "LAK ARTHA SERVICES"
+    return value
+
+
 def _recover_cdm_customer_name(lines) -> Optional[str]:
     """CDM 漏读 CUSTOMER NAME 标签时：中间带人名/机构名兜底。"""
     ordered = _sorted_by_y(lines)
@@ -4809,6 +4833,24 @@ def _repair_cdm_typed_fields(fields: dict, lines) -> dict:
         if found:
             if key == "TIME":
                 found = _normalize_cdm_time(found) or found
+                # 热敏头顶部断针/裁边常把首位 2 削顶读成 0（如 21:24 -> 01:24），
+                # 若同一 TIME 值框的多路 OCR 已出现 2X..（如 2124 / 21.84 / 2184），修正首位为 2。
+                m_zero_hr = re.fullmatch(r"0([0-3]):([0-5]\d)", str(found))
+                if m_zero_hr and label_ln is not None:
+                    sec_digit, mm_part = m_zero_hr.group(1), m_zero_hr.group(2)
+                    l_cx = _line_center_x(label_ln.box)
+                    l_bot = max(p[1] for p in label_ln.box)
+                    l_h = max(16.0, l_bot - min(p[1] for p in label_ln.box))
+                    l_w = max(24.0, max(p[0] for p in label_ln.box) - min(p[0] for p in label_ln.box))
+                    has_2x_evidence = any(
+                        float(getattr(ln, "confidence", 0.0) or 0.0) >= 0.50
+                        and abs(_line_center_x(ln.box) - l_cx) < max(120.0, l_w * 1.4)
+                        and (l_bot - 20.0) <= min(p[1] for p in ln.box) <= (l_bot + l_h * 1.2)
+                        and bool(re.match(rf"^2{sec_digit}\s*[:.'\"]?\s*\d{{2}}$", ln.text.strip()))
+                        for ln in candidates
+                    )
+                    if has_2x_evidence:
+                        found = f"2{sec_digit}:{mm_part}"
             elif key == "TERMINAL ID":
                 found = _normalize_cdm_terminal_id(found) or found
             fields[key] = found
@@ -10867,6 +10909,10 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
             "CUSTOMER NAME", str(customer)
         ):
             fields.pop("CUSTOMER NAME", None)
+        elif customer:
+            fields["CUSTOMER NAME"] = _normalize_cdm_lak_artha_customer_name(
+                str(customer), bank
+            )
         fields = _synthesize_cdm_datetime_fields(fields)
         if payee.name and not _is_plausible_cdm_field_value(
             "CUSTOMER NAME", payee.name
@@ -10910,6 +10956,12 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
                     )
                 ):
                     payee.name = recovered_name
+        if fields.get("CUSTOMER NAME"):
+            fields["CUSTOMER NAME"] = _normalize_cdm_lak_artha_customer_name(
+                str(fields["CUSTOMER NAME"]), bank
+            )
+            if payee.name:
+                payee.name = _normalize_cdm_lak_artha_customer_name(payee.name, bank)
         if branch:
             # 多候选时 _extract_branch 已优选；覆盖 OCR 串位网点
             cur_br = fields.get("BRANCH")

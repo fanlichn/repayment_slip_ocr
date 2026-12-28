@@ -134,7 +134,10 @@ def _add_cdm_explicit_nulls(
         out.setdefault("CUSTOMER NAME", None)
     if any("narration" in text or "arration" in text for text in compacts):
         out.setdefault("NARRATION", None)
-    if any("mobileno" in text or "obileno" in text for text in compacts):
+    if any(
+        re.search(r"m[ouj]?b[il]len[ou]?|ob[il]len[ou]?", text)
+        for text in compacts
+    ):
         out.setdefault("MOBILE NO.", None)
     if is_total_deposit_cdm and any(text == "reference" for text in compacts):
         out.setdefault("REFERENCE", None)
@@ -640,6 +643,7 @@ def _prepare_cdm_header_band_crops(img: np.ndarray, lines: List[OcrLine]) -> Lis
     # TERMINAL 在 TIME 右侧（诊断裁 term）；上扩避免切掉 TERMINAL 标签
     x_term = int(w * 0.42)
     for ya, yb, xa in (
+        (y0 - 60, y1 + 40, rx0),
         (y0 - 100, y1 + 40, x_term),
         (y0 - 140, y1 + 80, int(w * 0.38)),
         (max(0, y0 - h * 0.10), min(h, y1 + 20), int(w * 0.40)),
@@ -753,13 +757,28 @@ def _run_cdm_direct_line_windows(
             crop = img[top:bottom, left:right]
             if crop.size == 0:
                 continue
-            # recognition-only 不需要 detector 的大白边；小图大 padding 会把 10px 字体压得更小。
-            line_pad = max(2, min(16, int(crop.shape[0] * 0.12)))
-            padded, ptop, pleft = _pad_crop_for_ocr(
-                crop, top, left, pad=line_pad
+            # recognition-only 不需要 detector 的大白边；灰底实拍若补纯白框会产生强边框阶跃干扰淡墨点阵字。
+            pad_y = max(2, min(10, int(crop.shape[0] * 0.08)))
+            pad_x = max(4, min(16, int(crop.shape[0] * 0.14)))
+            padded = cv2.copyMakeBorder(
+                crop, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_REPLICATE
             )
-            # 原图与 CLAHE 各直读一次；检测器路径再负责其它增强，避免过多调用。
-            preps = _cdm_band_prep_variants(padded, heavy=False)[:2]
+            ptop, pleft = float(top) - pad_y, float(left) - pad_x
+            # 单行细裁使用更细粒度的局部 CLAHE(2.0, 4x4)，避免 8x8 + clip 3.0 放大纸纹噪点。
+            if padded.shape[0] < 120:
+                gray_line = (
+                    cv2.cvtColor(padded, cv2.COLOR_BGR2GRAY)
+                    if len(padded.shape) == 3
+                    else padded
+                )
+                clahe_line = cv2.createCLAHE(
+                    clipLimit=2.0, tileGridSize=(4, 4)
+                ).apply(gray_line)
+                if len(padded.shape) == 3:
+                    clahe_line = cv2.cvtColor(clahe_line, cv2.COLOR_GRAY2BGR)
+                preps = [padded, clahe_line]
+            else:
+                preps = _cdm_band_prep_variants(padded, heavy=False)[:2]
             for prep_index in prep_indices:
                 if prep_index >= len(preps):
                     continue
@@ -952,6 +971,19 @@ def _cdm_header_direct_windows(img: np.ndarray, lines: List[OcrLine]) -> List[tu
     return _cdm_header_standard_windows(img, lines)
 
 
+def _cdm_header_label_role(text: str) -> Optional[str]:
+    norm = _norm_main_label(text)
+    if norm in {"date", "daie", "dati", "daii", "datee", "oate"}:
+        return "date"
+    if norm in {"time", "tiwe", "timi", "timl", "fime", "fiml", "1imi", "iimi"}:
+        return "time"
+    if norm in {"terminalid", "terminal"} or re.fullmatch(
+        r"[tfhie]?erminal(?:[it1s]?[do0s])?", norm
+    ):
+        return "terminal"
+    return None
+
+
 def _cdm_header_standard_windows(img: np.ndarray, lines: List[OcrLine]) -> List[tuple]:
     """Default date/time/terminal column windows."""
     h, w = img.shape[:2]
@@ -959,33 +991,82 @@ def _cdm_header_standard_windows(img: np.ndarray, lines: List[OcrLine]) -> List[
     labels = [
         ln
         for ln in lines
-        if _norm_main_label(ln.text) in {"date", "time", "terminalid", "terminal"}
+        if _cdm_header_label_role(ln.text) is not None
     ]
     label_bottoms = [max(p[1] for p in ln.box) for ln in labels]
-    y_trace = min(_anchor_ys(lines, ["trace"]), default=h * 0.37)
+    trace_boxes = [
+        ln.box
+        for ln in lines
+        if _norm_main_label(ln.text) in {"trace", "tace", "trac", "irac", "track"}
+    ]
+    y_trace = min(_anchor_ys(lines, ["trace", "tace"]), default=h * 0.37)
+    trace_top = min(
+        (min(p[1] for p in box) for box in trace_boxes),
+        default=y_trace - max(10.0, h * 0.015),
+    )
     # 各列标签有倾斜，取最早底边并上扩，避免切掉 08:03 / TERMINAL 首行。
     y0 = min(label_bottoms, default=y_trace - h * 0.075) - 15
     # TRACE 数值在标签上方，至少留约 2% 票高间隔，避免和 TIME 合成一行。
     y1 = y_trace - max(10.0, h * 0.02)
     if y1 - y0 < 50:
         y0, y1 = y_trace - h * 0.07, y_trace - 10
-    date_lines = [ln for ln in labels if _norm_main_label(ln.text) == "date"]
-    time_lines = [ln for ln in labels if _norm_main_label(ln.text) == "time"]
+    date_lines = [ln for ln in labels if _cdm_header_label_role(ln.text) == "date"]
+    time_lines = [ln for ln in labels if _cdm_header_label_role(ln.text) == "time"]
+    term_lines = [ln for ln in labels if _cdm_header_label_role(ln.text) == "terminal"]
     if date_lines and time_lines:
-        date_cx = _line_center_x(date_lines[0].box)
-        time_cx = _line_center_x(time_lines[0].box)
+        def _col_y_span(col_labels: List[OcrLine], top_frac: float, h_mult: float) -> tuple[float, float]:
+            best_lbl = max(
+                col_labels,
+                key=lambda ln: float(getattr(ln, "confidence", 0.0) or 0.0),
+            )
+            ly0 = min(p[1] for p in best_lbl.box)
+            ly1 = max(p[1] for p in best_lbl.box)
+            lh = max(16.0, ly1 - ly0)
+            cy0 = ly0 + top_frac * lh
+            cy1 = min(trace_top - 2.0, cy0 + h_mult * lh)
+            if cy1 - cy0 < 24.0:
+                cy1 = cy0 + max(28.0, lh)
+            return cy0, cy1
+
+        d_lbl = max(date_lines, key=lambda ln: float(getattr(ln, "confidence", 0.0) or 0.0))
+        t_lbl = max(time_lines, key=lambda ln: float(getattr(ln, "confidence", 0.0) or 0.0))
+        d_x0, d_x1 = min(p[0] for p in d_lbl.box), max(p[0] for p in d_lbl.box)
+        t_x0, t_x1 = min(p[0] for p in t_lbl.box), max(p[0] for p in t_lbl.box)
+        d_w = max(24.0, d_x1 - d_x0)
+        t_w = max(24.0, t_x1 - t_x0)
+        date_cx = _line_center_x(d_lbl.box)
+        time_cx = _line_center_x(t_lbl.box)
         gap = max(w * 0.08, time_cx - date_cx)
         boundary = (date_cx + time_cx) / 2
-        # TERMINAL 列约在 TIME 右一列；允许与 TIME 少量重叠，避免 ID 首字被切。
+
+        dy0, dy1 = _col_y_span(date_lines, 0.72, 1.25)
+        dx0 = max(rx0, d_x0 - 0.18 * d_w)
+        dx1 = min(t_x0 - 0.15 * d_w, d_x0 + 1.83 * d_w)
+        if dx1 - dx0 < 40.0:
+            dx0, dx1 = max(rx0, date_cx - gap * 0.55), boundary
+
+        ty0, ty1 = _col_y_span(time_lines, 0.68, 0.96)
+        tx0 = max(rx0, t_x0 - 0.10 * t_w)
+        tx1 = min(rx1, t_x0 + 1.30 * t_w)
+        if tx1 - tx0 < 40.0:
+            tx0, tx1 = boundary, min(rx1, time_cx + gap * 0.65)
+
+        if term_lines:
+            m_lbl = max(term_lines, key=lambda ln: float(getattr(ln, "confidence", 0.0) or 0.0))
+            m_x0, m_x1 = min(p[0] for p in m_lbl.box), max(p[0] for p in m_lbl.box)
+            m_w = max(40.0, m_x1 - m_x0)
+            my0, my1 = _col_y_span(term_lines, 0.74, 1.02)
+            mx0 = max(rx0, m_x0 - 0.06 * m_w)
+            mx1 = min(rx1, m_x1 + 0.04 * m_w)
+        else:
+            my0, my1 = ty0, ty1
+            mx0 = max(rx0, time_cx + gap * 0.50)
+            mx1 = min(rx1, time_cx + gap * 1.85)
+
         return [
-            (max(rx0, date_cx - gap * 0.55), y0, boundary, y1),
-            (boundary, y0, min(rx1, time_cx + gap * 0.65), y1),
-            (
-                max(rx0, time_cx + gap * 0.50),
-                y0,
-                min(rx1, time_cx + gap * 1.85),
-                y1,
-            ),
+            (dx0, dy0, dx1, dy1),
+            (tx0, ty0, tx1, ty1),
+            (mx0, my0, mx1, my1),
         ]
     span_x = rx1 - rx0
     cuts = (0.0, 0.27, 0.50, 1.0)
@@ -1379,25 +1460,36 @@ def _ocr_cdm_header_band(engine, img, lines: List[OcrLine]) -> List[OcrLine]:
     """复检 DATE / TIME / TERMINAL ID / BRANCH。"""
     if not get_settings().cdm_adaptive_early_stop:
         return _ocr_cdm_header_band_legacy(engine, img, lines)
-    windows = (
-        _cdm_header_direct_windows(img, lines)
-        + _cdm_branch_direct_windows(img, lines)
-    )
+    header_wins = _cdm_header_direct_windows(img, lines)
+    windows = header_wins + _cdm_branch_direct_windows(img, lines)
     found = _run_cdm_direct_line_windows(
-        engine, img, windows, prep_indices=(0,)
+        engine, img, windows, prep_indices=(0, 1)
     )
+    # DATE 首字符紧贴左裁剪边时易落入 CNN 左零填充感受野（如 27 误读为 20/21）；
+    # 用更宽水平边缘复制（px=20）补读一次 DATE 单行窗，让高置信真值胜出。
+    recognize_line = getattr(engine, "recognize_line", None)
+    if header_wins and callable(recognize_line):
+        h, w = img.shape[:2]
+        dx0, dy0, dx1, dy1 = header_wins[0]
+        left, right = max(0, int(dx0)), min(w, int(dx1))
+        top, bottom = max(0, int(dy0)), min(h, int(dy1))
+        if right - left >= 40 and bottom - top >= 24:
+            dcrop = img[top:bottom, left:right]
+            if dcrop.size > 0:
+                wide_pad = cv2.copyMakeBorder(
+                    dcrop, 4, 4, 20, 20, cv2.BORDER_REPLICATE
+                )
+                found = dedup_lines(
+                    found
+                    + _offset_ocr_lines(
+                        recognize_line(wide_pad),
+                        dy=float(top) - 4,
+                        dx=float(left) - 20,
+                        scale=1.0,
+                    )
+                )
     if not _cdm_missing_header_fields(
-        _probe_cdm_result(lines, found, "cdm_header_direct_raw")
-    ):
-        return found
-    found = dedup_lines(
-        found
-        + _run_cdm_direct_line_windows(
-            engine, img, windows, prep_indices=(1,)
-        )
-    )
-    if not _cdm_missing_header_fields(
-        _probe_cdm_result(lines, found, "cdm_header_direct_clahe")
+        _probe_cdm_result(lines, found, "cdm_header_direct")
     ):
         return found
 

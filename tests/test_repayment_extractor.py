@@ -7821,6 +7821,64 @@ def test_bank_sms_alert_unsorted_lines_and_letter_o_in_amount():
     assert r.fields["Status"] == "Successful"
 
 
+def test_combank_cdm_faded_header_daie_top_clipped_time_and_customer_typo():
+    """热敏头顶部断针导致 DATE->DAIE、21:24->01:24（同框另有 21.84/2124）、
+    SERVICES->BERVICES、MOBILE->MUBILE 时，应恢复紧致单行票头窗并准确还原各字段。"""
+    import numpy as np
+    from repayment_slip_ocr.main import (
+        _add_cdm_explicit_nulls,
+        _cdm_header_direct_windows,
+    )
+
+    img = np.zeros((2667, 1200, 3), dtype=np.uint8)
+    lines = [
+        _lr("CID COMMERCIAL BANK", 291, 415, 947, 490, 0.88),
+        _lr("KURUN MA CRM1 BR", 433, 611, 750, 659, 0.79),
+        _lr("DAIE", 239, 711, 335, 758, 0.80),
+        _lr("27/12/26", 222, 745, 415, 804, 0.74),
+        _lr("TIME", 473, 722, 557, 775, 0.95),
+        _lr("01:24", 475, 762, 571, 802, 0.68),
+        _lr("21.84", 475, 762, 572, 803, 0.65),
+        _lr("TERMINAL ID", 683, 717, 907, 767, 0.95),
+        _lr("RKURUNE1HT", 680, 760, 878, 802, 0.91),
+        _lr("TRACE", 231, 810, 342, 871, 0.96),
+        _lr("191", 490, 833, 554, 881, 0.98),
+        _lr("TRANSACTION", 229, 930, 454, 987, 0.99),
+        _lr("CARDLESS DEPOSIT", 542, 945, 857, 992, 0.95),
+        _lr("ACCOUNT NUMBER", 229, 1008, 540, 1065, 0.94),
+        _lr("1001096962", 525, 1022, 738, 1061, 0.99),
+        _lr("CUSTOMER NAME LAK ARTHA BERVICES", 220, 1083, 881, 1134, 0.89),
+        _lr("NARRATION LON", 210, 1192, 474, 1231, 0.94),
+        _lr("MUBILE NO.", 192, 1290, 396, 1337, 0.87),
+        _lr("SOURCE OF FUNDS:UNKNOWN", 184, 1356, 661, 1406, 0.91),
+        _lr("DEPOSIT AMOUNT:", 144, 1717, 470, 1756, 0.98),
+        _lr("LKR", 545, 1703, 623, 1747, 1.00),
+        _lr("1,700.00", 773, 1701, 976, 1751, 0.94),
+        _lr("TRANSACTION STATUS : SUCCESSFUL", 196, 1800, 895, 1848, 0.99),
+    ]
+    wins = _cdm_header_direct_windows(
+        img, [ln for ln in lines if ln.text != "27/12/26"]
+    )
+    assert len(wins) == 3
+    # DAIE 命中后单行值窗顶边必须在标签内部下沿附近（> 735），不得回退成包含整行标签的 653..830 双行高窗。
+    assert wins[0][1] > 735 and (wins[0][3] - wins[0][1]) < 80
+
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "commercial_bank"
+    assert r.datetime == "2026-12-27T21:24:00"
+    assert r.fields["DATE"] == "2026-12-27 00:00:00"
+    assert r.fields["TIME"] == "21:24"
+    assert r.fields["Date & Time"] == "2026-12-27 21:24:00"
+    assert r.fields["Transaction Date/Time"] == "2026-12-27 21:24:00"
+    assert r.fields["CUSTOMER NAME"] == "LAK ARTHA SERVICES"
+
+    out = dict(r.fields)
+    _add_cdm_explicit_nulls(out, r, lines)
+    assert "MOBILE NO." in out and out["MOBILE NO."] is None
+
+
+
 
 
 

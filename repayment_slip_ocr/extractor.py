@@ -1849,10 +1849,20 @@ def _extract_remarks(lines) -> Optional[str]:
         eligible = [other for other in ordered if other is ln or not _looks_like_remarks_hint(other.text)]
         current = eligible.index(ln)
         side = _value_to_right(current, eligible, ln)
-        if side and not _looks_like_remarks_hint(side) and not _looks_like_label_text(side):
+        if (
+            side
+            and not _looks_like_remarks_hint(side)
+            and not _looks_like_label_text(side)
+            and not re.search(r"(?i)\bs[o0]ur[cqg]e\s*[o0]f\s*funds\b", side)
+        ):
             return side
         below = _value_below(current, eligible, ln)
-        if below and not _looks_like_remarks_hint(below) and not _looks_like_label_text(below):
+        if (
+            below
+            and not _looks_like_remarks_hint(below)
+            and not _looks_like_label_text(below)
+            and not re.search(r"(?i)\bs[o0]ur[cqg]e\s*[o0]f\s*funds\b", below)
+        ):
             return below
     return None
 
@@ -2461,12 +2471,13 @@ _BANK_MARKERS = [
     ("peoples_leasing", ("people's leasing", "peoples leasing")),
     ("peoples_bank", ("peoplespay", "people's pay", "people's bank", "people's")),
     ("fintrex", ("fintrex",)),
+    # LB Finance CIM：须抢在 commercial_bank 之前（To Bank 常含 Commercial Bank / CommercialBank）
+    ("lb_finance", ("cash in mobile", "lb finance", "lbcim", "lb cim")),
     ("commercial_bank", ("cardless deposit", "caroless deposit", "commercialbank", "combank", "transfer within", "e-receipt", "bank reference number", "sender's account number", "beneficiary notified", "cash credit slip")),
     ("boc", ("bank of ceylon", "boc flex", "boc smartpay", "boc")),
     ("hnb", ("hnb",)),
     ("dfcc", ("dfcc bank", "dfcc")),
     ("nsb", ("nsb online banking", "nsb online payment", "nsb")),
-    ("lb_finance", ("cash in mobile", "lb finance", "lbcim")),
     ("pay_master", ("paymaster", "pay master")),
     ("qpayment", ("q payment", "qpayment")),
     ("flash", ("flash",)),
@@ -2681,6 +2692,19 @@ def _is_cash_deposit(lines) -> bool:
         head = norms & {"date", "time", "trace", "terminalid"}
         if len(head) >= 2 and ("trace" in head or "terminalid" in head):
             return True
+        # 暗光/斜拍漏读 DATE/TIME 时：表头/终端锚点 + CDM 正文特征仍可唯一判定为 CDM 小票
+        if (
+            "trace" in head
+            or "terminalid" in head
+            or any(_looks_like_terminal_id_value(ln.text) for ln in lines)
+        ) and (
+            any(k in norms for k in ("narration", "mobileno", "sourceoffunds", "depositamount"))
+            or re.search(
+                r"(?i)s[o0]ur[cqg]e\s*[o0]f\s*funds|[cg]ardless\s*depos|thank\s+you\s+for\s+banking",
+                full,
+            )
+        ):
+            return True
     # 竖拍暗光 CDM：DEPOSIT AMOUNT + (TRACE 或 SOURCE OF FUNDS 或 NOTES/VALUE/AMOUNT 表)
     if (
         "depositamount" in norms
@@ -2791,7 +2815,12 @@ def _is_ipay_receipt(lines) -> bool:
     )
     website = any(re.search(r"(?i)\bwww\W*pay\b", ln.text) for ln in lines)
     labels = {_norm_label(ln.text) for ln in lines}
-    return footer and website and {"transactiondate", "transactionid", "from", "to", "recipient"}.issubset(labels)
+    if footer and website and {"transactiondate", "transactionid", "from", "to", "recipient"}.issubset(labels):
+        return True
+    # 底部 iPay 页脚被裁剪时：Transaction Summary + 完整 iPay 字段集合仍可唯一识别
+    return "transactionsummary" in labels and {
+        "transactiondate", "transactionid", "type", "from", "to", "recipient", "status",
+    }.issubset(labels)
 
 
 def _is_hnb_app_receipt(lines) -> bool:
@@ -4553,12 +4582,16 @@ def _recover_cdm_account_number(lines) -> Optional[str]:
     y1 = None
     for ln in ordered:
         low = ln.text.lower()
-        if y0 is None and ("cardless" in low or _norm_label(ln.text) in {"transaction", "ransaction"}):
+        if y0 is None and (
+            "cardless" in low
+            or re.search(r"[cg]ardless\s*depos", low)
+            or _norm_label(ln.text) in {"transaction", "ransaction"}
+        ):
             y0 = _line_center_y(ln.box)
         if y0 is not None and y1 is None and (
-            _CDM_NARRATION_LABEL.search(ln.text) or any(
-                k in low for k in ("narration", "mobile", "source of funds", "notes")
-            )
+            _CDM_NARRATION_LABEL.search(ln.text)
+            or any(k in low for k in ("narration", "mobile", "source of funds", "notes"))
+            or re.search(r"s[o0]ur[cqg]e\s*[o0]f\s*funds", low)
         ):
             y1 = _line_center_y(ln.box)
     narration_lines = [line for line in ordered if _CDM_NARRATION_LABEL.search(line.text)]
@@ -4617,7 +4650,7 @@ def _normalize_cdm_lak_artha_customer_name(
         .replace("$", "s")
     )
     alpha = re.sub(r"[^a-z]", "", mapped)
-    if 13 <= len(alpha) <= 20 and alpha.startswith(("lak", "kak", "iak")) and "rvic" in alpha:
+    if 13 <= len(alpha) <= 20 and alpha.startswith(("lak", "kak", "iak")) and ("rvic" in alpha or "rvig" in alpha):
         return "LAK ARTHA SERVICES"
     return value
 
@@ -4628,10 +4661,15 @@ def _recover_cdm_customer_name(lines) -> Optional[str]:
     y0 = y1 = None
     for ln in ordered:
         low = ln.text.lower()
-        if y0 is None and ("cardless" in low or _norm_label(ln.text) in {"transaction", "ransaction"}):
+        if y0 is None and (
+            "cardless" in low
+            or re.search(r"[cg]ardless\s*depos", low)
+            or _norm_label(ln.text) in {"transaction", "ransaction"}
+        ):
             y0 = _line_center_y(ln.box)
-        if y0 is not None and y1 is None and any(
-            k in low for k in ("narration", "mobile", "source of funds", "notes")
+        if y0 is not None and y1 is None and (
+            any(k in low for k in ("narration", "mobile", "source of funds", "notes"))
+            or re.search(r"s[o0]ur[cqg]e\s*[o0]f\s*funds", low)
         ):
             y1 = _line_center_y(ln.box)
     # 机构名强证据优先，避免先遇到下一行 NARRAT ION : BKS47D 就错位。
@@ -4643,7 +4681,9 @@ def _recover_cdm_customer_name(lines) -> Optional[str]:
             continue
         compact = re.sub(r"[^a-z]", "", ln.text.lower())
         if "lakartha" in compact or "lakartna" in compact:
-            return "LAK ARTHA SERVICES" if "service" in compact else _clean(ln.text)
+            if "service" in compact or "servig" in compact or "rvic" in compact or "rvig" in compact:
+                return "LAK ARTHA SERVICES"
+            return _clean(ln.text)
     for ln in ordered:
         cy = _line_center_y(ln.box)
         if y0 is not None and cy < y0 - 20:
@@ -5029,6 +5069,8 @@ def _looks_like_cdm_notes_row_amount(amount: float, lines) -> bool:
             continue
         t = ln.text.strip()
         if re.fullmatch(r"\d{1,3}", t):
+            if int(t) <= 0 or float(getattr(ln, "confidence", 0.0) or 0.0) < 0.50:
+                continue
             if notes_x_min is not None and _line_center_x(ln.box) < notes_x_min:
                 continue
             if not any(abs(y - seen_y) < 15 for seen_y in qty_ys):
@@ -9418,6 +9460,211 @@ def _extract_sinhala_centered_transfer_receipt(lines, include_lines: bool) -> Re
     return res
 
 
+def _is_combank_sinhala_digital_receipt(lines) -> bool:
+    """ComBank Digital 僧伽罗语界面转账回执：居中 LKR + 收款方 + SYMF 参考号。"""
+    blob = " ".join(ln.text.lower() for ln in lines)
+    if any(k in blob for k in (
+        "from account", "pay from", "cardless", "fund transfer", "wepay", "vishwa",
+        "ipay", "beneficiary notified", "transaction details", "smartpay", "receipt details",
+        "txn ref", "dfcc",
+    )):
+        return False
+    norms = {_norm_label(ln.text) for ln in lines}
+    if {"from", "to"}.issubset(norms):
+        return False
+    has_symf = any(re.search(r"(?i)symf\d{14,}", ln.text) for ln in lines)
+    has_lkr = any(re.search(r"(?i)lkr\s*\d[\d,.]*", ln.text) for ln in lines)
+    has_acct = any(re.fullmatch(r"\d{8,14}", ln.text.strip()) for ln in lines)
+    return has_symf and has_lkr and has_acct
+
+
+def _extract_combank_sinhala_digital_receipt(lines, include_lines: bool) -> RepaymentResult:
+    ordered = _sorted_by_y(lines)
+    fields: dict = {"Status": "Successful"}
+
+    ref_match = None
+    for ln in ordered:
+        m = re.search(r"(?i)(symf\d{14,})", ln.text)
+        if not m:
+            continue
+        exact = 1 if re.fullmatch(r"(?i)symf\d{14,}", ln.text.strip()) else 0
+        score = (exact, float(getattr(ln, "confidence", 0.0) or 0.0))
+        if ref_match is None or score > ref_match[0]:
+            ref_match = (score, m.group(1).upper(), ln)
+    ref = ref_match[1] if ref_match else None
+    ref_ln = ref_match[2] if ref_match else None
+    ref_y = _line_center_y(ref_ln.box) if ref_ln else None
+    if ref:
+        fields["Payment Reference"] = ref
+        fields["Transaction Reference"] = ref
+
+    amount = None
+    amount_y = None
+    amt_cands = []
+    for ln in ordered:
+        cy = _line_center_y(ln.box)
+        if ref_y is not None and cy >= ref_y:
+            break
+        m = re.search(r"(?i)lkr\s*(\d[\d,.\s]*)", ln.text)
+        if not m:
+            continue
+        val = _parse_money(m.group(1))
+        if val is None or val < 1 or val >= 50_000_000:
+            continue
+        no_minus = 0 if ln.text.strip().startswith("-") else 1
+        amt_cands.append(((no_minus, float(getattr(ln, "confidence", 0.0) or 0.0)), val, cy))
+    if amt_cands:
+        _, amount, amount_y = max(amt_cands, key=lambda x: x[0])
+        fields["Amount"] = f"LKR {amount:,.2f}"
+
+    acct_rows: list[tuple[float, float, float, str]] = []
+    for ln in ordered:
+        cy = _line_center_y(ln.box)
+        if amount_y is not None and cy <= amount_y:
+            continue
+        if ref_y is not None and cy >= ref_y:
+            break
+        txt = ln.text.strip()
+        if not re.fullmatch(r"\d{8,14}", txt):
+            continue
+        conf = float(getattr(ln, "confidence", 0.0) or 0.0)
+        cx = _line_center_x(ln.box)
+        if acct_rows and abs(cy - acct_rows[-1][0]) < 18:
+            if conf > acct_rows[-1][1]:
+                acct_rows[-1] = (cy, conf, cx, txt)
+        else:
+            acct_rows.append((cy, conf, cx, txt))
+
+    payee_acct = None
+    payee_acct_y = None
+    payer_acct = None
+    if len(acct_rows) >= 2:
+        payee_acct_y, _, _, payee_acct = acct_rows[0]
+        payer_acct = acct_rows[-1][3]
+    elif len(acct_rows) == 1:
+        payee_acct_y, _, _, payee_acct = acct_rows[0]
+    if payee_acct:
+        fields["Beneficiary Account Number"] = payee_acct
+    if payer_acct:
+        fields["From Account"] = payer_acct
+
+    payee_name = None
+    upper_name_y = payee_acct_y if payee_acct_y is not None else ref_y
+    if upper_name_y is not None:
+        above = [
+            ln for ln in ordered
+            if (amount_y or 0) < _line_center_y(ln.box) < upper_name_y - 10
+            and _looks_like_lak_artha_name(ln.text)
+        ]
+        if above:
+            payee_name = "Lak Artha (Pvt) Ltd"
+        else:
+            name_cands = []
+            for ln in ordered:
+                cy = _line_center_y(ln.box)
+                if cy <= (amount_y or 0) + 10 or cy >= upper_name_y - 10:
+                    continue
+                if float(getattr(ln, "confidence", 0.0) or 0.0) < 0.78:
+                    continue
+                cand = ln.text.strip().rstrip(".")
+                if not re.fullmatch(r"[A-Za-z][A-Za-z .()&'-]{2,45}", cand):
+                    continue
+                if re.search(r"(?i)\b(lkr|rs|dialog|transfer|successful)\b", cand):
+                    continue
+                name_cands.append((cy, float(getattr(ln, "confidence", 0.0) or 0.0), cand))
+            if name_cands:
+                payee_name = max(name_cands, key=lambda item: (item[0], item[1]))[2]
+    if payee_name:
+        fields["Beneficiary Name"] = payee_name
+
+    dt = None
+    dt_lower = payee_acct_y if payee_acct_y is not None else (amount_y or 0.0)
+    dt_upper = ref_y if ref_y is not None else float("inf")
+    for ln in ordered:
+        cy = _line_center_y(ln.box)
+        if cy <= dt_lower or cy >= dt_upper:
+            continue
+        parsed = _parse_datetime(ln.text)
+        if parsed:
+            dt = parsed
+            break
+    if dt is None and ref:
+        m_symf = re.match(r"SYMF(20\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})", ref)
+        if m_symf:
+            s_y, s_mo, s_d, s_h, s_mi, _ = m_symf.groups()
+            for ln in ordered:
+                cy = _line_center_y(ln.box)
+                if cy <= dt_lower or cy >= dt_upper:
+                    continue
+                m_line = re.search(r"\b(\d{1,2}),\s*(20\d{2})\s+(\d{1,2}):(\d{2})\b", ln.text)
+                if not m_line:
+                    continue
+                d_val, y_val, h_val, mi_val = m_line.groups()
+                if (
+                    y_val == s_y
+                    and int(d_val) == int(s_d)
+                    and mi_val == s_mi
+                    and int(h_val) % 12 == int(s_h) % 12
+                ):
+                    dt = f"{s_y}-{s_mo}-{s_d}T{s_h}:{s_mi}:00"
+                    break
+    if dt:
+        fields["Date & Time"] = dt.replace("T", " ")
+
+    my_ref = None
+    receiver_ref = None
+    if ref_ln is not None and ref_y is not None:
+        ref_left = min(p[0] for p in ref_ln.box)
+        ref_right = max(p[0] for p in ref_ln.box)
+        right_cut = ref_left + (ref_right - ref_left) * 0.45
+        tail_rows: list[tuple[float, float, str]] = []
+        for ln in ordered:
+            cy = _line_center_y(ln.box)
+            if cy <= ref_y + 15 or cy > ref_y + 220:
+                continue
+            if min(p[0] for p in ln.box) < right_cut:
+                continue
+            conf = float(getattr(ln, "confidence", 0.0) or 0.0)
+            if conf < 0.80:
+                continue
+            txt = ln.text.strip()
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{1,39}", txt):
+                continue
+            if tail_rows and abs(cy - tail_rows[-1][0]) < 18:
+                if conf > tail_rows[-1][1]:
+                    tail_rows[-1] = (cy, conf, txt)
+            else:
+                if tail_rows and cy - tail_rows[-1][0] > 110:
+                    break
+                tail_rows.append((cy, conf, txt))
+        if len(tail_rows) >= 2:
+            my_ref = tail_rows[0][2]
+            receiver_ref = tail_rows[1][2]
+        elif len(tail_rows) == 1:
+            receiver_ref = tail_rows[0][2]
+    if my_ref:
+        fields["My Reference"] = my_ref
+    if receiver_ref:
+        fields["Beneficiary Reference"] = receiver_ref
+        fields["Remarks"] = receiver_ref
+
+    payer = PartyOut(account=payer_acct)
+    payer.account_prefix, payer.account_last4 = _derive_account_parts(payer.account)
+    payee = PartyOut(name=payee_name, account=payee_acct)
+    payee.account_prefix, payee.account_last4 = _derive_account_parts(payee.account)
+    res = _receipt_result(
+        lines, fields, bank="commercial_bank", payer=payer, payee=payee,
+        amount=amount, fee=None, total=amount, dt=dt,
+        reference=ref, remarks=receiver_ref, include_lines=include_lines,
+    )
+    res.status = "success"
+    if my_ref:
+        res.references.my_ref = my_ref
+    if receiver_ref:
+        res.references.receiver_ref = receiver_ref
+    return res
+
+
 def _is_seylan_mobile_receipt(lines) -> bool:
     blob = " ".join(ln.text.lower() for ln in lines)
     return (
@@ -10369,6 +10616,8 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
         return _extract_sampath_cash_deposit(lines, include_lines)
     if _is_sinhala_centered_transfer_receipt(lines):
         return _extract_sinhala_centered_transfer_receipt(lines, include_lines)
+    if _is_combank_sinhala_digital_receipt(lines):
+        return _extract_combank_sinhala_digital_receipt(lines, include_lines)
     original_boxes = {}
     if _is_cash_deposit(lines) and re.search(
         r"(?i)commercial\s*bank", " ".join(line.text for line in lines)
@@ -11043,10 +11292,28 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
                 fields["TRANSACTION STATUS"] = m.group(0).upper()
                 if fields["TRANSACTION STATUS"] == "SUCCESS":
                     fields["TRANSACTION STATUS"] = "SUCCESSFUL"
+        if not fields.get("SOURCE OF FUNDS"):
+            for ln in lines:
+                m_sof = re.match(
+                    r"(?i)^\s*s[o0]ur[cqg]e\s*[o0]f\s*funds\s*[:：\-]?\s*(.+)$",
+                    ln.text.strip(),
+                )
+                if m_sof and m_sof.group(1).strip():
+                    val_sof = m_sof.group(1).strip().upper()
+                    fields["SOURCE OF FUNDS"] = (
+                        "UNKNOWN" if re.fullmatch(r"UNK[NH]?OW[N]?", val_sof) else val_sof
+                    )
+                    break
         if not fields.get("TRANSACTION STATUS") and status == "success":
             # 仅当 OCR 原文能佐证成功时填写，避免无 Status 行时硬造
             if re.search(r"(?i)success", full_text):
                 fields["TRANSACTION STATUS"] = "SUCCESSFUL"
+        if not fields.get("TRANSACTION STATUS") and (
+            any(re.search(r"(?i)\bsu[cg]{2}[ef]s{1,2}f[ul]{0,2}\b", ln.text) for ln in lines)
+            and any(re.search(r"(?i)ransaction\s*statu[se]", ln.text) for ln in lines)
+        ):
+            fields["TRANSACTION STATUS"] = "SUCCESSFUL"
+            status = "success"
         # 竖拍串位后，结构化 terminal/trace 也常被右侧银行名污染，以修复后的扁平字段为准
         if fields.get("TERMINAL ID") and _looks_like_terminal_id_value(fields["TERMINAL ID"]):
             terminal_id = fields["TERMINAL ID"]
@@ -11106,13 +11373,13 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
     # CDM 空 NARRATION 常被写成 Remarks；标签残片/交易类型不得作为备注
     if fields.get("NARRATION") and (
         _looks_like_label_text(fields["NARRATION"])
-        or re.search(r"(?i)cardless\s*deposit|cash\s*deposit", fields["NARRATION"])
+        or re.search(r"(?i)cardless\s*deposit|cash\s*deposit|s[o0]ur[cqg]e\s*[o0]f\s*funds", fields["NARRATION"])
     ):
         fields.pop("NARRATION", None)
     if fields.get("Remarks") and (
         _looks_like_label_text(fields["Remarks"])
         or _looks_like_remarks_hint(fields["Remarks"])
-        or re.search(r"(?i)cardless\s*deposit|cash\s*deposit", fields["Remarks"])
+        or re.search(r"(?i)cardless\s*deposit|cash\s*deposit|s[o0]ur[cqg]e\s*[o0]f\s*funds", fields["Remarks"])
     ):
         fields.pop("Remarks", None)
     if fields.get("NARRATION") and not any("remark" in k.lower() for k in fields):

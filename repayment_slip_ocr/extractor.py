@@ -1552,6 +1552,12 @@ def _parse_datetime(s: str) -> Optional[str]:
     s = re.sub(r"(?i)(\d{1,2})[/.-](\d)[tl][/.-](\d{2,4})", r"\1/\g<2>1/\3", s)
     # 时间点号： "1.43 PM" / "1.43PM" -> "1:43 PM"
     s = re.sub(r"(?i)(\d{1,2})\.(\d{2})\s*(am|pm)", r"\1:\2 \3", s)
+    # Glued English month/day/year/time variants like "Dec29.20260258PM" or "Aug12,202604:38PM"
+    s = re.sub(
+        r"(?i)\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s*(\d{1,2})\s*[.,/ ]*\s*((?:19|20)\d{2})\s*(0?[1-9]|1[0-2])[:.]?([0-5]\d)\s*(am|pm)\b",
+        r"\1 \2 \3 \4:\5 \6",
+        s,
+    )
     # UBgo："02-Nov-2026 | 02:09 PM" / "02-Nov-202602:09PM"
     s = re.sub(r"\s*\|\s*", " ", s)
     s = re.sub(r"(?i)([A-Za-z]{3}-\d{4})(\d{1,2}:\d{2})", r"\1 \2", s)
@@ -6527,12 +6533,51 @@ def _is_dfcc_transfer_receipt(lines) -> bool:
 def _extract_dfcc_transfer_receipt(lines, include_lines: bool) -> RepaymentResult:
     ordered = _sorted_by_y(lines)
     fields = _build_label_fields(lines, ("Txn Ref", "Receiver Ref"), same_row=True)
+    if not fields.get("Txn Ref"):
+        for line in sorted(ordered, key=lambda l: float(getattr(l, "confidence", 0.0) or 0.0), reverse=True):
+            m = re.search(r"(?i)\btxn\s*ref\s*[:：]?\s*([A-Z0-9-]{4,})", line.text)
+            if m:
+                fields["Txn Ref"] = m.group(1).strip()
+                break
+    if not fields.get("Receiver Ref"):
+        for line in sorted(ordered, key=lambda l: float(getattr(l, "confidence", 0.0) or 0.0), reverse=True):
+            m = re.search(r"(?i)\breceiver\s*ref\s*[:：]\s*(.+)", line.text)
+            if m and m.group(1).strip():
+                fields["Receiver Ref"] = m.group(1).strip()
+                break
+    if not fields.get("Receiver Ref"):
+        txn_ys = [
+            _line_center_y(line.box) for line in ordered
+            if re.search(r"(?i)\btxn\s*ref\b", line.text)
+        ]
+        footer_ys = [
+            _line_center_y(line.box) for line in ordered
+            if re.search(r"(?i)\b(?:dfcc|fcc)\s*b[a^]nk\b|auto\s*generated\s*receipt", line.text)
+        ]
+        if txn_ys:
+            txn_y = min(txn_ys)
+            footer_y = min((y for y in footer_ys if y > txn_y), default=float("inf"))
+            # Sinhala label "ලබන්නාගේ යොමුව: <ref>" appears on the line right below Txn Ref.
+            sinhala_ref_cands = []
+            for line in ordered:
+                cy = _line_center_y(line.box)
+                if not (txn_y + 5 < cy < footer_y - 5):
+                    continue
+                if re.search(r"(?i)\btxn\s*ref\b|\bdfcc\b|auto\s*generated", line.text):
+                    continue
+                m = re.match(r"^[^:：]{1,40}[:：]\s*(.+)$", line.text.strip())
+                if m:
+                    val = _clean(m.group(1))
+                    if len(re.sub(r"[^A-Za-z0-9]", "", val)) >= 2:
+                        sinhala_ref_cands.append((float(getattr(line, "confidence", 0.0) or 0.0), val))
+            if sinhala_ref_cands:
+                fields["Receiver Ref"] = max(sinhala_ref_cands, key=lambda item: item[0])[1]
     amount, fee, total = _extract_amounts(lines)
     if amount is not None:
         fields["Amount"] = f"LKR {amount:,.2f}"
 
     dt = None
-    for line in ordered:
+    for line in sorted(ordered, key=lambda l: (_line_center_y(l.box), -float(getattr(l, "confidence", 0.0) or 0.0))):
         if re.search(r"(?i)\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s*\d", line.text):
             dt = _parse_datetime(line.text)
             if dt:
@@ -7570,26 +7615,39 @@ def _sampath_identifier_candidates(lines, label: str) -> dict[str, float]:
         bottom = max(point[1] for point in anchor.box)
         right = max(point[0] for point in anchor.box)
         anchor_y = _line_center_y(anchor.box)
+        anchor_x = _line_center_x(anchor.box)
+        adx = anchor.box[1][0] - anchor.box[0][0]
+        slope = (anchor.box[1][1] - anchor.box[0][1]) / adx if adx >= 40 else 0.0
+        slope = max(-0.35, min(0.35, slope))
         for value_line in lines:
             if value_line is anchor or min(point[0] for point in value_line.box) < right - 20:
                 continue
             value_top = min(point[1] for point in value_line.box)
             value_bottom = max(point[1] for point in value_line.box)
             overlap = min(bottom, value_bottom) - max(top, value_top)
-            if overlap < 0.5 * min(bottom - top, value_bottom - value_top):
+            vy = _line_center_y(value_line.box)
+            vx = _line_center_x(value_line.box)
+            proj_y = anchor_y + slope * (vx - anchor_x)
+            row_h = max(bottom - top, value_bottom - value_top, 20.0)
+            sloped_match = abs(slope) >= 0.04 and abs(vy - proj_y) <= 0.55 * row_h
+            if overlap < 0.5 * min(bottom - top, value_bottom - value_top) and not sloped_match:
                 # A photographed receipt can tilt enough that the distant
                 # value box no longer overlaps the short REFNO label box.
                 # Use this wider band only for the complete ATM reference.
                 value = value_line.text.strip()
-                dx = _line_center_x(value_line.box) - _line_center_x(anchor.box)
-                dy = abs(_line_center_y(value_line.box) - _line_center_y(anchor.box))
+                dx = vx - anchor_x
+                dy = abs(vy - anchor_y)
                 if (label != "REFNO" or not re.fullmatch(r"(?i)A\d{21}-\d{2}", value)
                         or dy > max(bottom - top, 0.18 * dx)):
                     continue
             # On slanted slips, TRX ID's digits can slightly overlap the ATM ID row.
             if label == "ATM ID" and trx_ys and re.fullmatch(r"\d{4,12}", _clean(value_line.text)):
-                vy = _line_center_y(value_line.box)
-                if min(abs(vy - ty) for ty in trx_ys) < abs(vy - anchor_y):
+                expected_atm_y = proj_y if abs(slope) >= 0.04 else anchor_y
+                expected_trx_offsets = [
+                    ty + (slope * (vx - anchor_x) if abs(slope) >= 0.04 else 0.0)
+                    for ty in trx_ys
+                ]
+                if min(abs(vy - ty) for ty in expected_trx_offsets) < abs(vy - expected_atm_y):
                     continue
             add(value_line.text, value_line.confidence)
     return candidates
@@ -7758,6 +7816,8 @@ def _sampath_consistent_table_sum(lines) -> Optional[float]:
     xs = [_line_center_x(headers[key].box) for key in ("denom", "qty", "amount")]
     if not (xs[0] < xs[1] < xs[2]):
         return None
+    table_slope = (_line_center_y(headers["amount"].box) - _line_center_y(headers["denom"].box)) / (xs[2] - xs[0])
+    table_slope = max(-0.35, min(0.35, table_slope))
     header_y = max(_line_center_y(line.box) for line in headers.values())
     end_y = min((_line_center_y(line.box) for line in lines
                  if _norm_label(line.text) in {"remark", "mark", "total", "otal", "tal"}
@@ -7769,10 +7829,14 @@ def _sampath_consistent_table_sum(lines) -> Optional[float]:
     rows = []
     for denom in sorted(denoms, key=lambda line: _line_center_y(line.box)):
         y = _line_center_y(denom.box)
+        denom_cx = _line_center_x(denom.box)
         h = max(p[1] for p in denom.box) - min(p[1] for p in denom.box)
         if rows and abs(rows[-1][0] - y) < h * 0.5:
             continue
-        row = [line for line in numeric if abs(_line_center_y(line.box) - y) <= max(15, h)]
+        row = [
+            line for line in numeric
+            if abs(_line_center_y(line.box) - (y + table_slope * (_line_center_x(line.box) - denom_cx))) <= max(15, h)
+        ]
         qty = [line for line in row if (xs[0] + xs[1]) / 2 <= _line_center_x(line.box) < (xs[1] + xs[2]) / 2]
         amounts = [line for line in row if _line_center_x(line.box) >= (xs[1] + xs[2]) / 2]
         if not qty or not amounts:
@@ -10059,11 +10123,211 @@ def _extract_centrix_receipt(lines, include_lines: bool) -> RepaymentResult:
 
 def _is_seylan_fund_transfer_receipt(lines) -> bool:
     blob = " ".join(ln.text.lower() for ln in lines)
-    return (
+    if (
         "seylan" in blob
         and "fund transfer receipt" in blob
         and ("source account" in blob or "destination account" in blob)
+    ):
+        return True
+    has_source_and_dest = (
+        "source account" in blob
+        and ("destination account details" in blob or "destination account" in blob)
     )
+    top_hits = sum(
+        1 for marker in (
+            "transaction reference",
+            "transaction type",
+            "transaction date/time",
+            "beneficiary reference",
+            "transaction purpose",
+        )
+        if marker in blob
+    )
+    return has_source_and_dest and top_hits >= 3
+
+
+def _boc_flex_match_label(text: str) -> Optional[str]:
+    """Match BOC Flex labels with tolerance for low-res OCR typos."""
+    n = _norm_label(text)
+    if not n:
+        return None
+    for lbl in _BOC_FLEX_LABELS:
+        if n == _norm_label(lbl):
+            return lbl
+    if re.search(r"^(?:transact|trarsact|tars)", n):
+        if re.search(r"am[o0]u|ar[o0]urt|amoure", n):
+            return "Transaction Amount"
+        if "date" in n or "time" in n:
+            return "Transaction Date & Time"
+        if n.endswith("id"):
+            return "Transaction ID"
+        if "statu" in n or n.endswith("stat"):
+            return "Transaction Status"
+    if "charge" in n and "fee" in n:
+        return "Charges & Fee"
+    if n in {"remarks", "remark", "ramrts"}:
+        return "Remarks"
+    if n.startswith("accountnum") or re.fullmatch(r"acc[o0]urtnum.*", n):
+        return "Account Number"
+    if n == "accountno":
+        return "Account No"
+    if "sender" in n or n.startswith(("serar", "ssryr")):
+        if "name" in n or "narne" in n or "nae" in n:
+            return "Sender's Name"
+        if "bank" in n or "bark" in n or "bana" in n:
+            return "Sender's Bank"
+    if any(tok in n for tok in ("beneficiary", "bengficiary", "berefciary", "benetciary", "benefciary")):
+        if "name" in n or "narne" in n or "nre" in n:
+            return "Beneficiary Name"
+        if "bank" in n or "bark" in n:
+            return "Beneficiary Bank"
+    return None
+
+
+def _extract_boc_flex(lines, include_lines: bool) -> RepaymentResult:
+    ordered = _sorted_by_y(lines)
+    sender_y = next(
+        (_line_center_y(ln.box) for ln in ordered if "sender" in _norm_label(ln.text) and "detail" in _norm_label(ln.text)),
+        None,
+    )
+    bene_y = next(
+        (_line_center_y(ln.box) for ln in ordered if any(t in _norm_label(ln.text) for t in ("beneficiary", "bensfclary", "senetcay")) and ("detail" in _norm_label(ln.text) or "datals" in _norm_label(ln.text) or "ac" in _norm_label(ln.text))),
+        None,
+    )
+    cands: dict[str, list[tuple[float, str]]] = {}
+
+    def add_cand(key: str, val: str, conf: float) -> None:
+        cleaned = re.sub(r"^\s*[:：]\s*", "", val).strip()
+        if cleaned:
+            cands.setdefault(key, []).append((float(conf or 0.0), cleaned))
+
+    for ln in ordered:
+        txt = ln.text.strip()
+        if ":" in txt or "：" in txt:
+            left_part, right_part = re.split(r"[:：]", txt, maxsplit=1)
+            lbl = _boc_flex_match_label(left_part)
+            if lbl and right_part.strip():
+                add_cand(lbl, right_part, ln.confidence)
+                continue
+        lbl = _boc_flex_match_label(txt)
+        if not lbl:
+            continue
+        l_top = min(p[1] for p in ln.box)
+        l_bottom = max(p[1] for p in ln.box)
+        l_right = max(p[0] for p in ln.box)
+        l_cy = _line_center_y(ln.box)
+        l_h = max(20.0, l_bottom - l_top)
+        if lbl == "Account Number" and bene_y is not None and l_cy > bene_y:
+            lbl = "Account No"
+        elif lbl == "Account No" and sender_y is not None and bene_y is not None and sender_y < l_cy < bene_y:
+            lbl = "Account Number"
+        for other in ordered:
+            if other is ln:
+                continue
+            if min(p[0] for p in other.box) < max(350.0, l_right + 10.0):
+                continue
+            o_top = min(p[1] for p in other.box)
+            o_bottom = max(p[1] for p in other.box)
+            o_cy = _line_center_y(other.box)
+            overlap = min(l_bottom, o_bottom) - max(l_top, o_top)
+            if overlap >= 0.35 * min(l_h, max(12.0, o_bottom - o_top)) or abs(o_cy - l_cy) <= 0.65 * l_h:
+                if _boc_flex_match_label(other.text) is not None:
+                    continue
+                add_cand(lbl, other.text, other.confidence)
+
+    fields: dict[str, str] = {}
+    amount = fee = None
+    for money_key in ("Transaction Amount", "Charges & Fee"):
+        parsed_cands = []
+        for conf, raw in cands.get(money_key, []):
+            val = _parse_money(_normalize_money_text(raw))
+            if val is not None and val < 50_000_000:
+                parsed_cands.append((bool(re.search(r"[.,]\d{2}\b", raw)), conf, val))
+        if parsed_cands:
+            _, _, best_val = max(parsed_cands)
+            fields[money_key] = f"LKR {best_val:,.2f}"
+            if money_key == "Transaction Amount":
+                amount = best_val
+            else:
+                fee = best_val
+
+    dt = None
+    dt_cands = []
+    for conf, raw in cands.get("Transaction Date & Time", []):
+        parsed_dt = _parse_datetime(raw)
+        if parsed_dt:
+            dt_cands.append((conf, parsed_dt))
+    if dt_cands:
+        _, dt = max(dt_cands)
+        fields["Transaction Date & Time"] = dt.replace("T", " ")
+
+    id_cands = [
+        (bool(re.fullmatch(r"(?i)FX\d{8,}", raw.strip())), conf, raw.strip())
+        for conf, raw in cands.get("Transaction ID", [])
+        if re.fullmatch(r"[A-Za-z0-9-]{6,}", raw.strip())
+    ]
+    if id_cands:
+        fields["Transaction ID"] = max(id_cands)[2]
+
+    status_cands = []
+    for conf, raw in cands.get("Transaction Status", []):
+        m = re.search(r"(?i)\b(successful|success|failed|fail|pending)\b", raw)
+        if m:
+            status_cands.append((conf, m.group(1).upper()))
+    if status_cands:
+        fields["Transaction Status"] = max(status_cands)[1]
+
+    for key in ("Remarks", "Sender's Name", "Beneficiary Name"):
+        if cands.get(key):
+            fields[key] = max(cands[key], key=lambda item: item[0])[1]
+
+    for bank_key, patterns in (
+        ("Sender's Bank", [(r"(?i)b[ae]nk\s*[o0]f\s*ceyl[o0]n|b[ae]nk\s*[o0]f\s*ceyon", "Bank of Ceylon")]),
+        ("Beneficiary Bank", [(r"(?i)commercial\s*ba[rn]k", "Commercial Bank")]),
+    ):
+        bank_cands = cands.get(bank_key, [])
+        if bank_cands:
+            matched = []
+            for conf, raw in bank_cands:
+                for pat, canonical in patterns:
+                    if re.search(pat, raw):
+                        matched.append((conf, canonical))
+            fields[bank_key] = max(matched, key=lambda item: item[0])[1] if matched else max(bank_cands, key=lambda item: item[0])[1]
+
+    for acct_key in ("Account Number", "Account No"):
+        acct_cands = [
+            (bool(re.fullmatch(r"[*xX\d]{4,20}", raw.strip())), len(re.sub(r"\D", "", raw)), conf, raw.strip())
+            for conf, raw in cands.get(acct_key, [])
+            if re.search(r"\d{3,}", raw)
+        ]
+        if acct_cands:
+            fields[acct_key] = max(acct_cands)[3]
+
+    payer = PartyOut(
+        name=fields.get("Sender's Name"),
+        account=fields.get("Account Number"),
+        bank=fields.get("Sender's Bank") or "Bank of Ceylon",
+    )
+    payer.account_prefix, payer.account_last4 = _derive_account_parts(payer.account)
+    payee_name = fields.get("Beneficiary Name")
+    payee_acct = _account_token(fields.get("Account No", "")) or fields.get("Account No")
+    payee = PartyOut(
+        name=payee_name,
+        account=payee_acct,
+        bank=fields.get("Beneficiary Bank"),
+    )
+    payee.account_prefix, payee.account_last4 = _derive_account_parts(payee.account)
+    total = (amount + fee) if (amount is not None and fee is not None) else amount
+    res = _receipt_result(
+        lines, fields, bank="boc", payer=payer, payee=payee,
+        amount=amount, fee=fee, total=total, dt=dt,
+        reference=fields.get("Transaction ID"), remarks=fields.get("Remarks"),
+        include_lines=include_lines,
+    )
+    # Keep BOC Flex's native "Transaction Date & Time" without duplicating Date & Time unless needed
+    if fields.get("Transaction Date & Time") and res.fields.get("Date & Time") == fields.get("Transaction Date & Time"):
+        res.fields.pop("Date & Time", None)
+    return res
 
 
 def _extract_seylan_fund_transfer_receipt(lines, include_lines: bool) -> RepaymentResult:
@@ -10558,6 +10822,8 @@ def extract(lines, include_lines: bool = False) -> RepaymentResult:
         return _extract_seylan_transfer_voucher(lines, include_lines)
     if _is_seylan_fund_transfer_receipt(lines):
         return _extract_seylan_fund_transfer_receipt(lines, include_lines)
+    if _is_boc_flex(lines):
+        return _extract_boc_flex(lines, include_lines)
     if _is_seylan_mobile_receipt(lines):
         return _extract_seylan_mobile_receipt(lines, include_lines)
     if _is_receipt_details_transfer(lines):

@@ -1902,6 +1902,33 @@ def _sideways_sampath_rotation(lines: List[OcrLine], image_width: int) -> Option
     return cv2.ROTATE_90_CLOCKWISE if difference > 0 else cv2.ROTATE_90_COUNTERCLOCKWISE
 
 
+def _sideways_seylan_fund_transfer_rotation(lines: List[OcrLine], image_width: int) -> Optional[int]:
+    """Detect a sideways Seylan fund transfer receipt even if its top title is cropped."""
+    headers, body = [], []
+    distinct_top = set()
+    top_keys = {
+        "transactionreference", "transactiontype", "transactiondatetime",
+        "beneficiaryreference", "transactionpurpose",
+    }
+    for line in lines:
+        if not _is_tall_box(line.box):
+            continue
+        label = re.sub(r"[^a-z]", "", line.text.lower())
+        x = _line_center_x(line.box)
+        if label in top_keys or label in {"amount", "status", "fundtransferreceipt", "seylan"}:
+            headers.append(x)
+            if label in top_keys:
+                distinct_top.add(label)
+        elif label in {"sourceaccount", "destinationaccountdetails", "destinationaccount"}:
+            body.append(x)
+    if len(distinct_top) < 2 or not headers or not body:
+        return None
+    difference = float(np.median(body) - np.median(headers))
+    if abs(difference) < image_width * 0.1:
+        return None
+    return cv2.ROTATE_90_CLOCKWISE if difference > 0 else cv2.ROTATE_90_COUNTERCLOCKWISE
+
+
 def _sideways_seylan_rotation(lines: List[OcrLine], image_width: int) -> Optional[int]:
     """Detect a sideways Seylan CDM slip from its vertical header and footer anchors."""
     headers, body = [], []
@@ -1926,6 +1953,33 @@ def _sideways_seylan_rotation(lines: List[OcrLine], image_width: int) -> Optiona
         ):
             body.append(x)
     if not has_seylan or not headers or not body:
+        return None
+    difference = float(np.median(body) - np.median(headers))
+    if abs(difference) < image_width * 0.1:
+        return None
+    return cv2.ROTATE_90_CLOCKWISE if difference > 0 else cv2.ROTATE_90_COUNTERCLOCKWISE
+
+
+def _sideways_seylan_fund_transfer_rotation(lines: List[OcrLine], image_width: int) -> Optional[int]:
+    """Detect a sideways Seylan fund transfer receipt even if its top title is cropped."""
+    headers, body = [], []
+    distinct_top = set()
+    top_keys = {
+        "transactionreference", "transactiontype", "transactiondatetime",
+        "beneficiaryreference", "transactionpurpose",
+    }
+    for line in lines:
+        if not _is_tall_box(line.box):
+            continue
+        label = re.sub(r"[^a-z]", "", line.text.lower())
+        x = _line_center_x(line.box)
+        if label in top_keys or label in {"amount", "status", "fundtransferreceipt", "seylan"}:
+            headers.append(x)
+            if label in top_keys:
+                distinct_top.add(label)
+        elif label in {"sourceaccount", "destinationaccountdetails", "destinationaccount"}:
+            body.append(x)
+    if len(distinct_top) < 2 or not headers or not body:
         return None
     difference = float(np.median(body) - np.median(headers))
     if abs(difference) < image_width * 0.1:
@@ -1960,6 +2014,33 @@ def _sideways_nsb_pay_rotation(lines: List[OcrLine], image_width: int) -> Option
     return cv2.ROTATE_90_CLOCKWISE if difference > 0 else cv2.ROTATE_90_COUNTERCLOCKWISE
 
 
+def _sideways_seylan_fund_transfer_rotation(lines: List[OcrLine], image_width: int) -> Optional[int]:
+    """Detect a sideways Seylan fund transfer receipt even if its top title is cropped."""
+    headers, body = [], []
+    distinct_top = set()
+    top_keys = {
+        "transactionreference", "transactiontype", "transactiondatetime",
+        "beneficiaryreference", "transactionpurpose",
+    }
+    for line in lines:
+        if not _is_tall_box(line.box):
+            continue
+        label = re.sub(r"[^a-z]", "", line.text.lower())
+        x = _line_center_x(line.box)
+        if label in top_keys or label in {"amount", "status", "fundtransferreceipt", "seylan"}:
+            headers.append(x)
+            if label in top_keys:
+                distinct_top.add(label)
+        elif label in {"sourceaccount", "destinationaccountdetails", "destinationaccount"}:
+            body.append(x)
+    if len(distinct_top) < 2 or not headers or not body:
+        return None
+    difference = float(np.median(body) - np.median(headers))
+    if abs(difference) < image_width * 0.1:
+        return None
+    return cv2.ROTATE_90_CLOCKWISE if difference > 0 else cv2.ROTATE_90_COUNTERCLOCKWISE
+
+
 def _sideways_seylan_voucher_rotation(lines: List[OcrLine], image_width: int) -> Optional[int]:
     """Detect a sideways Seylan Bank funds transfer voucher from vertical header and validation anchors."""
     headers, body = [], []
@@ -1983,6 +2064,33 @@ def _sideways_seylan_voucher_rotation(lines: List[OcrLine], image_width: int) ->
         ):
             body.append(x)
     if not has_seylan or not has_voucher or not headers or not body:
+        return None
+    difference = float(np.median(body) - np.median(headers))
+    if abs(difference) < image_width * 0.1:
+        return None
+    return cv2.ROTATE_90_CLOCKWISE if difference > 0 else cv2.ROTATE_90_COUNTERCLOCKWISE
+
+
+def _sideways_seylan_fund_transfer_rotation(lines: List[OcrLine], image_width: int) -> Optional[int]:
+    """Detect a sideways Seylan fund transfer receipt even if its top title is cropped."""
+    headers, body = [], []
+    distinct_top = set()
+    top_keys = {
+        "transactionreference", "transactiontype", "transactiondatetime",
+        "beneficiaryreference", "transactionpurpose",
+    }
+    for line in lines:
+        if not _is_tall_box(line.box):
+            continue
+        label = re.sub(r"[^a-z]", "", line.text.lower())
+        x = _line_center_x(line.box)
+        if label in top_keys or label in {"amount", "status", "fundtransferreceipt", "seylan"}:
+            headers.append(x)
+            if label in top_keys:
+                distinct_top.add(label)
+        elif label in {"sourceaccount", "destinationaccountdetails", "destinationaccount"}:
+            body.append(x)
+    if len(distinct_top) < 2 or not headers or not body:
         return None
     difference = float(np.median(body) - np.median(headers))
     if abs(difference) < image_width * 0.1:
@@ -2140,6 +2248,8 @@ def _recognize_impl(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
                 rotation = _sideways_nsb_pay_rotation(lines, img.shape[1])
             if rotation is None:
                 rotation = _sideways_seylan_voucher_rotation(lines, img.shape[1])
+            if rotation is None:
+                rotation = _sideways_seylan_fund_transfer_rotation(lines, img.shape[1])
             if rotation is not None:
                 orientation_checked = True
                 img = cv2.rotate(img, rotation)

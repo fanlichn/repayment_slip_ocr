@@ -8034,6 +8034,185 @@ def test_combank_sinhala_digital_receipt_with_symf_ref():
     assert r.fields["Remarks"] == "Lakcash"
 
 
+def test_seylan_fund_transfer_sideways_and_cropped_header():
+    """Seylan PDF 转账回执被裁掉顶部标题且顺时针横拍时，应检测到旋转并准确提取全部字段。"""
+    import cv2
+    from repayment_slip_ocr.main import _sideways_seylan_fund_transfer_rotation
+
+    tall_lines = [
+        _lr("Transaction Reference", 1465, 311, 1550, 905, 0.99),
+        _lr("Transaction Type", 1368, 319, 1458, 772, 0.99),
+        _lr("Transaction Date/Time", 1276, 314, 1361, 902, 0.99),
+        _lr("Beneficiary Reference", 1002, 311, 1081, 883, 0.99),
+        _lr("Transaction Purpose", 902, 317, 984, 851, 0.99),
+        _lr("Source Account", 732, 309, 812, 726, 0.99),
+        _lr("Destination Account Details", 285, 309, 353, 1011, 0.99),
+    ]
+    assert _sideways_seylan_fund_transfer_rotation(tall_lines, 1650) == cv2.ROTATE_90_COUNTERCLOCKWISE
+
+    upright_cropped = [
+        _lr("Transaction Reference", 300, 100, 750, 145, 0.99),
+        _lr("FT0010830719", 950, 100, 1280, 145, 0.99),
+        _lr("Transaction Type", 300, 180, 680, 225, 0.99),
+        _lr("INTERNAL", 950, 180, 1180, 225, 0.99),
+        _lr("Transaction Date/Time", 300, 260, 760, 305, 0.99),
+        _lr("2026/12/29 16:55:35", 950, 260, 1380, 305, 0.99),
+        _lr("Amount", 300, 340, 480, 385, 0.99),
+        _lr("LKR 13,800.00", 950, 340, 1280, 385, 0.99),
+        _lr("Status", 300, 420, 450, 465, 0.99),
+        _lr("Completed", 950, 420, 1180, 465, 0.99),
+        _lr("Beneficiary Reference", 300, 500, 750, 545, 0.99),
+        _lr("online loan", 950, 500, 1200, 545, 0.99),
+        _lr("Transaction Purpose", 300, 580, 730, 625, 0.99),
+        _lr("Rent or Lease payment", 950, 580, 1420, 625, 0.99),
+        _lr("Source Account", 300, 720, 650, 765, 0.99),
+        _lr("Account No", 300, 840, 560, 885, 0.99),
+        _lr("065013893692001", 950, 840, 1350, 885, 0.99),
+        _lr("Account Type", 300, 920, 600, 965, 0.99),
+        _lr("Current Account", 950, 920, 1320, 965, 0.99),
+        _lr("Destination Account Details", 300, 1080, 860, 1125, 0.99),
+        _lr("Account No", 300, 1220, 560, 1265, 0.99),
+        _lr("175013968708001", 950, 1220, 1350, 1265, 0.99),
+    ]
+    r = extract(upright_cropped)
+    assert r.success is True
+    assert r.bank == "seylan_bank"
+    assert r.amount == 13800.0
+    assert r.datetime == "2026-12-29T16:55:35"
+    assert r.payer.account == "065013893692001"
+    assert r.payee.account == "175013968708001"
+    assert r.payee.bank == "Seylan Bank"
+    assert r.fields["Transaction Reference"] == "FT0010830719"
+    assert r.fields["Beneficiary Reference"] == "online loan"
+
+
+def test_dfcc_glued_txnref_date_and_sinhala_receiver_ref():
+    """DFCC 回执：粘连的 TxnRef、Dec29.20260258PM 与僧伽罗语 Receiver Ref 均应正确提取。"""
+    lines = [
+        _lr("Fund Transfer Receipt", 248, 135, 955, 202, 0.97),
+        _lr("LKR 1,000.00", 345, 332, 855, 411, 0.98),
+        _lr("Dec29.20260258PM", 378, 534, 828, 577, 0.95),
+        _lr("From", 540, 804, 666, 867, 1.0),
+        _lr("Hewana Hendige Ruwini", 252, 910, 950, 968, 0.99),
+        _lr("Tharangani Fernando", 300, 986, 905, 1040, 0.99),
+        _lr("*****0582", 514, 1078, 758, 1140, 0.91),
+        _lr("To", 575, 1237, 630, 1283, 0.98),
+        _lr("Lasp Ltd", 475, 1334, 730, 1395, 0.99),
+        _lr("1001096962", 460, 1439, 742, 1490, 0.99),
+        _lr("COMMERCIAL BANK", 372, 1533, 828, 1577, 0.91),
+        _lr("TxnRef:SYMF202612291458185492172", 152, 1807, 1050, 1850, 0.98),
+        _lr("x:lakartha", 282, 1891, 920, 1945, 0.89),
+        _lr("DFCC BANK", 434, 2222, 808, 2295, 0.93),
+        _lr("This is an auto generated receipt", 263, 2346, 943, 2399, 0.96),
+    ]
+    r = extract(lines)
+    assert r.bank == "dfcc"
+    assert r.amount == 1000.0
+    assert r.datetime == "2026-12-29T14:58:00"
+    assert r.fields["Date & Time"] == "2026-12-29 14:58:00"
+    assert r.fields["Txn Ref"] == "SYMF202612291458185492172"
+    assert r.fields["Transaction Reference"] == "SYMF202612291458185492172"
+    assert r.fields["Receiver Ref"] == "lakartha"
+
+
+def test_boc_flex_low_res_ocr_typos_and_two_column_sections():
+    """BOC Flex 低分辨率截图出现标签拼写损坏及双变体日期/银行名冲突时，应正确归类与纠错。"""
+    lines = [
+        _lr("BOC", 69, 304, 178, 361, 0.98),
+        _lr("Flex Online Banking", 76, 368, 873, 445, 0.94),
+        _lr("Fund Transfer", 495, 555, 705, 588, 0.98),
+        _lr("Transaction Details", 67, 630, 278, 657, 0.91),
+        _lr("Trarsactian Arourt", 73, 722, 294, 750, 0.85),
+        _lr(":LKR1,000.00", 491, 718, 671, 752, 0.93),
+        _lr("Trarsaction Date &Time", 73, 765, 341, 793, 0.90),
+        _lr("29-12-20260611AM", 493, 765, 754, 793, 0.89),
+        _lr(":29-12-202506:11AM", 493, 765, 754, 793, 0.86),
+        _lr("TrarsactionID", 70, 804, 235, 842, 0.94),
+        _lr(": FX14299093900000", 490, 805, 742, 840, 0.98),
+        _lr("Charges & Fee", 71, 852, 241, 885, 0.93),
+        _lr("LKR25.00", 491, 852, 639, 885, 0.96),
+        _lr("Remarks", 69, 897, 176, 931, 0.91),
+        _lr(":rilartidesha", 489, 897, 675, 931, 0.79),
+        _lr("Transaction Statun", 73, 944, 276, 972, 0.86),
+        _lr(":SUCCESS", 491, 941, 639, 974, 0.97),
+        _lr("Sender AC Detalls", 69, 1041, 276, 1068, 0.89),
+        _lr("Account Number", 68, 1127, 259, 1165, 0.95),
+        _lr("6926", 491, 1123, 597, 1163, 0.95),
+        _lr("Sender's Name", 69, 1175, 245, 1208, 0.96),
+        _lr(":MRSTNSNDESILVA", 493, 1177, 782, 1204, 0.98),
+        _lr("Sender's Bank", 73, 1222, 233, 1249, 0.91),
+        _lr(": Bant d Cryo", 495, 1222, 683, 1249, 0.87),
+        _lr("Bank of Ceylon", 493, 1220, 683, 1248, 0.83),
+        _lr("BensfclaryAVC Datals", 69, 1318, 318, 1346, 0.86),
+        _lr("Account No", 69, 1407, 203, 1440, 0.93),
+        _lr("100106962", 493, 1409, 655, 1436, 0.96),
+        _lr("BenefciaryName", 69, 1450, 268, 1484, 0.96),
+        _lr("lak artha services", 493, 1450, 711, 1484, 0.89),
+        _lr("BengficiaryBank", 71, 1497, 261, 1531, 0.91),
+        _lr(":Commercial Bark", 495, 1497, 711, 1525, 0.92),
+    ]
+    r = extract(lines)
+    assert r.bank == "boc"
+    assert r.amount == 1000.0
+    assert r.fee == 25.0
+    assert r.datetime == "2026-12-29T06:11:00"
+    assert r.payer.account == "6926"
+    assert r.payer.bank == "Bank of Ceylon"
+    assert r.payee.account == "100106962"
+    assert r.payee.bank == "Commercial Bank"
+    assert r.fields["Transaction Amount"] == "LKR 1,000.00"
+    assert r.fields["Transaction Date & Time"] == "2026-12-29 06:11:00"
+    assert r.fields["Transaction ID"] == "FX14299093900000"
+    assert r.fields["Transaction Status"] == "SUCCESS"
+    assert r.fields["Sender's Bank"] == "Bank of Ceylon"
+    assert r.fields["Beneficiary Bank"] == "Commercial Bank"
+
+
+def test_sampath_tilted_atm_trx_ids_and_thumb_covered_total_with_tilted_denom_table():
+    """Sampath 倾斜小票上 ATM ID / TRX ID 错位且 TOTAL 被手指遮挡时，按斜率对齐编号与面额表汇总金额。"""
+    from app.ocr_engine import OcrLine
+
+    lines = [
+        OcrLine("Sampath Bank PLC", 0.99, [[369, 166], [775, 89], [789, 160], [382, 237]]),
+        OcrLine("DATE", 0.99, [[98, 268], [221, 274], [219, 321], [96, 315]]),
+        OcrLine("28-12-2026", 0.99, [[286, 275], [554, 287], [552, 332], [284, 319]]),
+        OcrLine("TIME", 0.99, [[101, 316], [223, 316], [223, 362], [101, 362]]),
+        OcrLine("9:44 PM", 0.99, [[370, 317], [565, 327], [563, 374], [368, 364]]),
+        OcrLine("ATM ID :", 0.96, [[638, 281], [837, 236], [849, 292], [650, 337]]),
+        OcrLine("A0011721", 0.98, [[911, 208], [1131, 154], [1144, 210], [925, 264]]),
+        OcrLine("TRXID", 0.94, [[645, 330], [802, 297], [814, 354], [657, 387]]),
+        OcrLine("133778", 0.99, [[971, 248], [1145, 205], [1159, 261], [985, 304]]),
+        OcrLine("TRANSACTION", 0.99, [[111, 411], [413, 416], [412, 462], [110, 457]]),
+        OcrLine("CARDLESS CASH DEPOSIT", 0.98, [[575, 417], [1133, 318], [1147, 394], [589, 493]]),
+        OcrLine("CUSTOMER NAME", 0.99, [[115, 517], [466, 525], [465, 571], [114, 564]]),
+        OcrLine("ACCOUNT NUMBER :", 0.99, [[115, 575], [547, 580], [547, 625], [115, 620]]),
+        OcrLine("000911004008", 0.99, [[577, 580], [896, 536], [903, 589], [584, 633]]),
+        OcrLine("DENOM", 0.99, [[117, 631], [262, 631], [262, 680], [117, 680]]),
+        OcrLine("QTY", 0.99, [[535, 630], [624, 623], [628, 677], [539, 683]]),
+        OcrLine("AMOUNT", 0.99, [[975, 567], [1148, 538], [1156, 584], [983, 613]]),
+        OcrLine("0100", 0.99, [[117, 680], [240, 680], [240, 735], [117, 735]]),
+        OcrLine("0005", 0.99, [[535, 680], [646, 672], [650, 724], [539, 732]]),
+        OcrLine("500", 0.99, [[1057, 600], [1154, 584], [1162, 636], [1065, 651]]),
+        OcrLine("0500", 0.99, [[121, 738], [240, 738], [240, 787], [121, 787]]),
+        OcrLine("0001", 0.99, [[539, 730], [643, 721], [648, 772], [544, 781]]),
+        OcrLine("500", 0.99, [[1061, 648], [1159, 636], [1165, 687], [1067, 699]]),
+        OcrLine("1000", 0.99, [[128, 789], [243, 789], [243, 840], [128, 840]]),
+        OcrLine("0004", 0.99, [[539, 781], [648, 771], [652, 822], [544, 832]]),
+        OcrLine("4000", 0.99, [[1032, 702], [1163, 684], [1170, 740], [1040, 758]]),
+        OcrLine("LKR5.000.00", 0.98, [[400, 1134], [690, 1110], [694, 1159], [404, 1183]]),
+        OcrLine("SUCCESS", 0.99, [[396, 1184], [571, 1170], [575, 1219], [400, 1233]]),
+        OcrLine("A001172120261228214405-03", 0.99, [[389, 1234], [1043, 1183], [1047, 1236], [393, 1288]]),
+    ]
+    r = extract(lines)
+    assert r.bank == "sampath_bank"
+    assert r.fields["ATM ID"] == "A0011721"
+    assert r.fields["TRX ID"] == "133778"
+    assert r.amount == 5000.0
+    assert r.fields["TOTAL"] == "5,000.00"
+    assert r.fields["STATUS"] == "SUCCESS"
+    assert r.fields["REFNO"] == "A001172120261228214405-03"
+
+
 
 
 

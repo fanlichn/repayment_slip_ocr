@@ -4489,12 +4489,21 @@ def _pick_cdm_typed_near(idx: int, ordered, label_line, key: str) -> Optional[st
             digits = re.sub(r"\D", "", text)
             weak = 1 if (len(digits) < 10 or digits.startswith("00")) else 0
             acct_boost = (weak, -len(digits))
+        if (
+            kn == "trace"
+            and (label_right - label_left) >= (ly1 - ly0)
+            and ox1 <= label_left + 10
+        ):
+            # 正向凭条 TRACE 印在左列边缘，其左侧属于票外背景（如桌面木纹误读为 '1'），绝非 TRACE 值。
+            continue
         if ox1 <= label_left + 30 and y_overlap > 0 and (
             kn != "time" or ly0 <= ocy <= ly1
         ):
             # TIME 左侧仅接受中心落在标签行内的值：DATE 列误读（12-20 来自 29/12/20）
             # 常位于 TIME 标签左下方，与标签底部仅擦边重叠，不能当同行值。
-            score = (0, acct_boost, conf, -y_overlap, label_left - ox1)
+            # 右侧同行（tier 0）始终优先于左侧（tier 1），避免左缘背景噪点压过右侧真值。
+            left_tier = 0 if kn == "time" else 1
+            score = (left_tier, acct_boost, conf, -y_overlap, label_left - ox1)
         elif ox0 >= label_right - 20 and y_overlap > 0:
             # 同带右侧：TIME 竖拍真值常在这里，优先于「下方」
             if kn == "trace":

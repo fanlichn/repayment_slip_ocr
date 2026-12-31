@@ -135,7 +135,7 @@ def _add_cdm_explicit_nulls(
     if any("narration" in text or "arration" in text for text in compacts):
         out.setdefault("NARRATION", None)
     if any(
-        re.search(r"m[ouj]?b[il]len[ou]?|ob[il]len[ou]?", text)
+        re.search(r"m[oujc]?b[il]le[nm][ouc]?|ob[il]le[nm][ouc]?", text)
         for text in compacts
     ):
         out.setdefault("MOBILE NO.", None)
@@ -220,14 +220,19 @@ def _cdm_missing_deposit_amount(result, lines: List[OcrLine]) -> bool:
 
 
 def _cdm_missing_header_fields(result) -> bool:
-    """缺 DATE/TIME/TERMINAL ID/BRANCH 时复检票头。"""
+    """缺 DATE/TIME/TERMINAL ID/BRANCH，或 DATE 年份因 26->20 误读明显过旧时复检票头。"""
     if not _is_cdm_result(result):
         return False
     fields = result.fields or {}
-    return any(
+    if any(
         not fields.get(key)
         for key in ("DATE", "TIME", "TERMINAL ID", "BRANCH")
-    )
+    ):
+        return True
+    m_year = re.match(r"^\s*(20\d{2})[-/]", str(fields.get("DATE") or ""))
+    if m_year and int(m_year.group(1)) < time.localtime().tm_year - 1:
+        return True
+    return False
 
 
 def _looks_like_row_subtotal_deposit(amount: float, fields: dict) -> bool:
@@ -783,7 +788,11 @@ def _run_cdm_direct_line_windows(
                 if prep_index >= len(preps):
                     continue
                 prep = preps[prep_index]
-                raw = recognize_line(prep)
+                raw = [
+                    ln
+                    for ln in recognize_line(prep)
+                    if float(getattr(ln, "confidence", 0.0) or 0.0) >= 0.50
+                ]
                 found = dedup_lines(
                     found + _offset_ocr_lines(raw, dy=ptop, dx=pleft, scale=1.0)
                 )
@@ -1039,7 +1048,7 @@ def _cdm_header_standard_windows(img: np.ndarray, lines: List[OcrLine]) -> List[
         gap = max(w * 0.08, time_cx - date_cx)
         boundary = (date_cx + time_cx) / 2
 
-        dy0, dy1 = _col_y_span(date_lines, 0.72, 1.25)
+        dy0, dy1 = _col_y_span(date_lines, 0.72, 1.40)
         dx0 = max(rx0, d_x0 - 0.18 * d_w)
         dx1 = min(t_x0 - 0.15 * d_w, d_x0 + 1.83 * d_w)
         if dx1 - dx0 < 40.0:
@@ -1470,27 +1479,75 @@ def _ocr_cdm_header_band(engine, img, lines: List[OcrLine]) -> List[OcrLine]:
     recognize_line = getattr(engine, "recognize_line", None)
     if header_wins and callable(recognize_line):
         h, w = img.shape[:2]
-        dx0, dy0, dx1, dy1 = header_wins[0]
+        # 原有读法：首个 DATE 窗（可能是 damaged 窗）+ 水平 px=20 边缘复制，保持不变（修复 27->21）。
+        ox0, oy0, ox1, oy1 = header_wins[0]
+        oleft, oright = max(0, int(ox0)), min(w, int(ox1))
+        otop, obottom = max(0, int(oy0)), min(h, int(oy1))
+        if oright - oleft >= 40 and obottom - otop >= 24:
+            ocrop = img[otop:obottom, oleft:oright]
+            if ocrop.size > 0:
+                found = dedup_lines(
+                    found
+                    + _offset_ocr_lines(
+                        recognize_line(
+                            cv2.copyMakeBorder(ocrop, 4, 4, 20, 20, cv2.BORDER_REPLICATE)
+                        ),
+                        dy=float(otop) - 4,
+                        dx=float(oleft) - 20,
+                        scale=1.0,
+                    )
+                )
+        # 追加：标准 DATE 列窗口 + CLAHE 放大读；damaged_date_windows（高框下 65%）
+        # 会切掉数字顶部，使 29/12/26 的 6 被读成 0。
+        std_wins = _cdm_header_standard_windows(img, lines)
+        dx0, dy0, dx1, dy1 = std_wins[0] if std_wins else header_wins[0]
         left, right = max(0, int(dx0)), min(w, int(dx1))
         top, bottom = max(0, int(dy0)), min(h, int(dy1))
         if right - left >= 40 and bottom - top >= 24:
             dcrop = img[top:bottom, left:right]
             if dcrop.size > 0:
-                wide_pad = cv2.copyMakeBorder(
-                    dcrop, 4, 4, 20, 20, cv2.BORDER_REPLICATE
-                )
-                found = dedup_lines(
-                    found
-                    + _offset_ocr_lines(
-                        recognize_line(wide_pad),
-                        dy=float(top) - 4,
-                        dx=float(left) - 20,
-                        scale=1.0,
+                for sc in (1.0, 2.5):
+                    scaled_d = (
+                        cv2.resize(
+                            dcrop, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC
+                        )
+                        if sc != 1.0
+                        else dcrop
                     )
-                )
-    if not _cdm_missing_header_fields(
-        _probe_cdm_result(lines, found, "cdm_header_direct")
-    ):
+                    py_d = int(round(6 * sc))
+                    px_d = int(round(16 * sc))
+                    wide_pad = cv2.copyMakeBorder(
+                        scaled_d, py_d, py_d, px_d, px_d, cv2.BORDER_REPLICATE
+                    )
+                    g_d = (
+                        cv2.cvtColor(wide_pad, cv2.COLOR_BGR2GRAY)
+                        if len(wide_pad.shape) == 3
+                        else wide_pad
+                    )
+                    cl_d = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(4, 4)).apply(g_d)
+                    if len(wide_pad.shape) == 3:
+                        cl_d = cv2.cvtColor(cl_d, cv2.COLOR_GRAY2BGR)
+                    candidates_d = [wide_pad, cl_d] if sc == 1.0 else [cl_d]
+                    for cand_img in candidates_d:
+                        raw_d = [
+                            ln
+                            for ln in recognize_line(cand_img)
+                            if float(getattr(ln, "confidence", 0.0) or 0.0) >= 0.50
+                        ]
+                        found = dedup_lines(
+                            found
+                            + _offset_ocr_lines(
+                                raw_d,
+                                dy=float(top) - 6.0,
+                                dx=float(left) - 16.0,
+                                scale=sc,
+                            )
+                        )
+    direct_probe = _probe_cdm_result(lines, found, "cdm_header_direct")
+    if not _cdm_missing_header_fields(direct_probe):
+        return found
+    # 若四个票头字段均已有值（仅因 DATE 年份偏旧触发了上面的单行放大 CLAHE 复检），不再进入耗时的 6 窗检测器循环。
+    if all((direct_probe.fields or {}).get(k) for k in ("DATE", "TIME", "TERMINAL ID", "BRANCH")):
         return found
 
     def complete(extras: List[OcrLine]) -> bool:

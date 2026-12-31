@@ -8213,6 +8213,263 @@ def test_sampath_tilted_atm_trx_ids_and_thumb_covered_total_with_tilted_denom_ta
     assert r.fields["REFNO"] == "A001172120261228214405-03"
 
 
+def test_combank_cdm_dim_union_pl_recovers_amount_notes_account_date_and_blank_narration():
+    """暗光手持 ComBank CDM（UNION PL-CRM3）：
+    1) 5.70000 丢第二小数点（或线上噪点 70,050.00）且首行张数 2 漏检时，应反推 NOTES=2 | 1 | 1 并还原 DEPOSIT AMOUNT=5,700.00；
+    2) 1001056962 / 10010569620（9->5 模糊 + 末尾粘 0）结合户名 LAK ARTHA 还原为 1001096962；
+    3) CUSTONER/CUSTUNER NAME LAK ARTHA SEAVICES 剥离错字标签前缀并归一化为 LAK ARTHA SERVICES；
+    4) 独立高置信 NARRATION 标签行被直读臆造低置信乱码（CSAPNAAO / EASEPAMA）时应剔除并保留 NARRATION=null；
+    5) SCURCE OF FUNDS UNKNO / MCBILE NO 应识别为 SOURCE OF FUNDS=UNKNOWN 与 MOBILE NO.=null；
+    6) DATE 年份误读为 2020 时 _cdm_missing_header_fields 应返回 True 触发票头复检以恢复 2026。"""
+    from types import SimpleNamespace
+    from repayment_slip_ocr.main import (
+        _add_cdm_explicit_nulls,
+        _cdm_missing_header_fields,
+    )
+
+    stale_hdr = SimpleNamespace(
+        doc_type="cash_deposit_slip",
+        fields={
+            "DATE": "2020-12-29 00:00:00",
+            "TIME": "21:18",
+            "TERMINAL ID": "RUNICN3HT",
+            "BRANCH": "UNION PL-CRM3 BR",
+            "TRANSACTION": "CARDLESS DEPOSIT",
+        },
+    )
+    assert _cdm_missing_header_fields(stale_hdr) is True
+
+    lines = [
+        _lr("COMMERCIAL BANK", 285, 377, 881, 482, 0.93),
+        _lr("UNION PL-CRM3 BR", 421, 577, 702, 637, 0.78),
+        _lr("DATE", 236, 667, 326, 707, 0.99),
+        _lr("29/12/20", 235, 700, 387, 748, 0.98),
+        _lr("29/12/26", 222, 696, 400, 752, 0.86),
+        _lr("TIME", 454, 679, 535, 726, 0.99),
+        _lr("2118", 452, 715, 548, 761, 0.99),
+        _lr("TERMINAL ID", 643, 691, 836, 736, 0.81),
+        _lr("RUNICNF3HT", 625, 721, 848, 769, 0.84),
+        _lr("TRACE", 236, 768, 332, 817, 0.98),
+        _lr("8265", 448, 779, 530, 830, 0.99),
+        _lr("TRANSACTION", 235, 875, 435, 925, 0.99),
+        _lr("CARDLESS DEFOSIT", 517, 889, 790, 936, 0.80),
+        _lr("ACCOUNT NUMBER", 232, 947, 500, 998, 0.88),
+        _lr("10010569620", 508, 947, 927, 1006, 0.62),
+        _lr("1001056962", 508, 947, 710, 1006, 0.87),
+        _lr("CUSTUNER NAME LAK ARTHA SEAVICES", 230, 1016, 808, 1067, 0.90),
+        _lr("NARRATION", 221, 1116, 397, 1161, 0.98),
+        _lr("NARRATIONCSAPNAAO", 178, 1120, 927, 1178, 0.58),
+        _lr("MCBILE NO", 223, 1223, 393, 1260, 0.87),
+        _lr("SCURCE OF FUNDS UNKNO", 218, 1289, 627, 1329, 0.90),
+        _lr("NOTES", 213, 1396, 318, 1437, 0.99),
+        _lr("VALUE", 371, 1389, 470, 1429, 0.97),
+        _lr("AMOUNT", 755, 1390, 868, 1444, 0.95),
+        _lr("LKR10000", 364, 1458, 591, 1496, 0.97),
+        _lr("200.00", 753, 1457, 868, 1511, 0.94),
+        _lr("LKR500.00", 370, 1492, 590, 1530, 0.85),
+        _lr("50000", 753, 1490, 866, 1545, 0.87),
+        _lr("LKR5.00000", 370, 1525, 587, 1565, 0.95),
+        _lr("5.000.00", 720, 1524, 866, 1580, 0.87),
+        _lr("DEPOSIT AMOUNT", 209, 1605, 464, 1643, 0.92),
+        _lr("5.70000", 716, 1590, 862, 1649, 0.93),
+        _lr("IRANSACLIOH STATUS", 270, 1673, 582, 1704, 0.83),
+        _lr("SUCCESSFO", 630, 1657, 791, 1702, 0.88),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "commercial_bank"
+    assert r.amount == 5700.0
+    assert r.total_debit == 5700.0
+    assert r.datetime == "2026-12-29T21:18:00"
+    assert r.fields["DATE"] == "2026-12-29 00:00:00"
+    assert r.fields["TIME"] == "21:18"
+    assert r.fields["Date & Time"] == "2026-12-29 21:18:00"
+    assert r.fields["Transaction Date/Time"] == "2026-12-29 21:18:00"
+    assert r.fields["ACCOUNT NUMBER"] == "1001096962"
+    assert r.fields["CUSTOMER NAME"] == "LAK ARTHA SERVICES"
+    assert r.fields["NOTES"] == "2 | 1 | 1"
+    assert r.fields["VALUE"] == "LKR 100.00 | LKR 500.00 | LKR 5,000.00"
+    assert r.fields["AMOUNT"] == "200.00 | 500.00 | 5,000.00"
+    assert r.fields["DEPOSIT AMOUNT"] == "5,700.00"
+    assert r.fields["SOURCE OF FUNDS"] == "UNKNOWN"
+    assert r.fields["TRANSACTION STATUS"] == "SUCCESSFUL"
+    assert "NARRATION" not in r.fields
+    assert "Remarks" not in r.fields
+
+    out = dict(r.fields)
+    _add_cdm_explicit_nulls(out, r, lines)
+    assert "NARRATION" in out and out["NARRATION"] is None
+    assert "MOBILE NO." in out and out["MOBILE NO."] is None
+
+
+def test_boc_flex_low_res_pn_time_and_garbled_labels():
+    """BOC Flex 低分辨率截图：PN 误读与 Trarsaction Anount/TrareecSonArmourt 等标签损坏应完整提取。"""
+    lines_a = [
+        _lr("Flex Online Banking", 200, 310, 720, 350, 0.99),
+        _lr("Trarsaction Anount", 80, 645, 290, 675, 0.96),
+        _lr(":LKR500.00", 500, 645, 640, 675, 0.99),
+        _lr("TrarrsacticnDute&Time", 80, 690, 320, 720, 0.72),
+        _lr("30-12-202603:24PN", 500, 690, 730, 720, 0.83),
+        _lr("Transaction i0", 80, 735, 240, 765, 0.80),
+        _lr("FX14368259700000", 500, 735, 730, 765, 0.95),
+        _lr("Charges & Fee", 80, 780, 230, 810, 0.91),
+        _lr(":LKR25.00", 500, 780, 620, 810, 0.96),
+        _lr("Remarks", 80, 825, 170, 855, 0.84),
+        _lr(":madusharka", 500, 825, 650, 855, 0.88),
+        _lr("TransactionStarus", 80, 870, 260, 900, 0.86),
+        _lr(":SUCCESS", 500, 870, 620, 900, 0.96),
+        _lr("Sender A/C Details", 80, 965, 260, 995, 0.85),
+        _lr("Account Namber", 80, 1055, 240, 1085, 0.74),
+        _lr("0786", 500, 1055, 580, 1085, 0.84),
+        _lr("Sender'sName", 80, 1100, 230, 1130, 0.96),
+        _lr(":MRRDPMADUSANKA", 500, 1100, 760, 1130, 0.90),
+        _lr("Sender'sBank", 80, 1145, 220, 1175, 0.93),
+        _lr(":Bank ef Ceylon", 500, 1145, 670, 1175, 0.91),
+        _lr("BanefciaryAC Detalsl", 80, 1245, 300, 1275, 0.85),
+        _lr("AccountNo", 80, 1335, 200, 1365, 0.80),
+        _lr("1001006962", 500, 1335, 650, 1365, 0.90),
+        _lr("BenefgaryName", 80, 1380, 240, 1410, 0.87),
+        _lr("k artha send", 500, 1380, 680, 1410, 0.74),
+        _lr("Beneficary Bark", 80, 1425, 240, 1455, 0.85),
+        _lr(":Commercial Bark", 500, 1425, 700, 1455, 0.88),
+    ]
+    ra = extract(lines_a)
+    assert ra.bank == "boc"
+    assert ra.amount == 500.0
+    assert ra.fee == 25.0
+    assert ra.datetime == "2026-12-30T15:24:00"
+    assert ra.fields["Transaction ID"] == "FX14368259700000"
+    assert ra.fields["Transaction Status"] == "SUCCESS"
+    assert ra.fields["Account Number"] == "0786"
+    assert ra.fields["Sender's Bank"] == "Bank of Ceylon"
+    assert ra.fields["Beneficiary Bank"] == "Commercial Bank"
+    assert ra.fields["Beneficiary Name"] == "k artha send"
+
+    lines_b = [
+        _lr("Flex Online Banking", 200, 205, 720, 245, 0.98),
+        _lr("TrareecSonArmourt", 80, 525, 300, 555, 0.78),
+        _lr("LKR1,000.00", 500, 525, 660, 555, 0.96),
+        _lr("Trarsaction Date & Tine", 80, 565, 330, 595, 0.94),
+        _lr(": 30-12-20260128PM", 500, 565, 730, 595, 0.90),
+        _lr("TrarsactionID", 80, 610, 250, 640, 0.98),
+        _lr(":FX14362332600000", 500, 610, 730, 640, 0.96),
+        _lr("Charges &Fee", 80, 650, 250, 680, 0.86),
+        _lr("LKR25.00", 500, 650, 630, 680, 0.97),
+        _lr("Reraks", 80, 695, 200, 725, 0.84),
+        _lr("1000", 500, 695, 570, 725, 0.99),
+        _lr("TrarsactionStatus", 80, 740, 280, 770, 0.96),
+        _lr(":SUCCESS", 500, 740, 630, 770, 0.92),
+        _lr("SanderAC Detals", 80, 835, 280, 865, 0.81),
+        _lr("Account Nanbor", 80, 920, 260, 950, 0.92),
+        _lr("0652", 500, 920, 580, 950, 0.91),
+        _lr("Sorxt nore", 80, 965, 250, 995, 0.65),
+        _lr(":MRASSFARVN", 500, 965, 710, 995, 0.95),
+        _lr("Sander'sBank", 80, 1005, 240, 1035, 0.93),
+        _lr(": Dask of Coy/cn", 500, 1005, 670, 1035, 0.89),
+        _lr("Banefciary AC Detalls", 80, 1100, 310, 1130, 0.73),
+        _lr("Account Na", 80, 1185, 220, 1215, 0.98),
+        _lr("1001050902", 500, 1185, 660, 1215, 0.87),
+        _lr("Beneisiary Nare", 80, 1230, 270, 1260, 0.88),
+        _lr("lok cooh", 500, 1230, 640, 1260, 0.81),
+        _lr("Beneisiary Bank", 80, 1275, 270, 1305, 0.87),
+        _lr(":CormercelBark", 500, 1275, 690, 1305, 0.88),
+    ]
+    rb = extract(lines_b)
+    assert rb.bank == "boc"
+    assert rb.amount == 1000.0
+    assert rb.fee == 25.0
+    assert rb.datetime == "2026-12-30T13:28:00"
+    assert rb.fields["Remarks"] == "1000"
+    assert rb.fields["Account Number"] == "0652"
+    assert rb.fields["Sender's Name"] == "MRASSFARVN"
+    assert rb.fields["Sender's Bank"] == "Bank of Ceylon"
+    assert rb.fields["Account No"] == "1001050902"
+    assert rb.fields["Beneficiary Bank"] == "Commercial Bank"
+
+
+def test_combank_qplus_low_res_fuzzy_labels_and_dc_date():
+    """ComBank Q+ 低分辨率回执：标签轻微拼错及 Wd Dc30202614:10 日期应完整识别。"""
+    lines = [
+        _lr("ComBank Q+ Digital Receipt", 300, 390, 900, 425, 1.00),
+        _lr("Reference10", 140, 470, 320, 498, 0.70),
+        _lr("636408240602", 650, 470, 890, 498, 0.88),
+        _lr("Date", 140, 505, 240, 533, 0.95),
+        _lr("Wd Dc30202614:10", 650, 505, 950, 533, 0.85),
+        _lr("Recpiert's Bark", 140, 538, 340, 566, 0.74),
+        _lr("Cammerdid Bank", 650, 538, 900, 566, 0.79),
+        _lr("AocantNo", 140, 571, 300, 599, 0.82),
+        _lr("X00XX6962", 650, 571, 860, 599, 0.59),
+        _lr("Recpiert's Name", 140, 604, 340, 632, 0.78),
+        _lr("LAKARTHASERMCES", 650, 604, 940, 632, 0.93),
+        _lr("BilAmount", 140, 635, 300, 663, 0.90),
+        _lr("651.17.KR", 650, 635, 850, 663, 0.81),
+        _lr("Trraacion Fed", 140, 668, 330, 696, 0.58),
+        _lr("25.00", 650, 668, 820, 696, 0.80),
+        _lr("Traraa cion sa we", 140, 701, 360, 729, 0.67),
+        _lr("SJO", 650, 701, 790, 729, 0.53),
+        _lr("Pwpose", 140, 734, 280, 762, 0.80),
+        _lr("Ma od leieus f ynmta", 650, 734, 960, 762, 0.70),
+        _lr("Trandered From", 140, 767, 340, 795, 0.77),
+        _lr("21251", 650, 767, 810, 795, 0.80),
+        _lr("2162561", 650, 767, 850, 795, 0.73),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "commercial_bank"
+    assert r.amount == 651.17
+    assert r.fee == 25.0
+    assert r.datetime == "2026-12-30T14:10:00"
+    assert r.fields["Reference ID"] == "636408240602"
+    assert r.fields["Account No"] == "XXXXX6962"
+    assert r.fields["Recipient's Bank"] == "Commercial Bank"
+    assert r.fields["Transferred From"] == "2162561"
+    assert "Transaction Status" not in r.fields
+
+
+def test_ndb_receipt_recovers_clipped_pay_to_label():
+    """NDB 回执中 Pay To 标签被截断为 Pa 时，仍应识别为 NDB 并提取收款方姓名与账号。"""
+    lines = [
+        _lr("NDB bank", 80, 70, 270, 105, 0.99),
+        _lr("National Development Bank PLC", 80, 140, 460, 175, 1.00),
+        _lr("Amount", 550, 340, 670, 372, 1.00),
+        _lr("LKR 1,000.00", 490, 412, 730, 452, 1.00),
+        _lr("Pa", 95, 548, 155, 580, 1.00),
+        _lr("Lak Artha", 980, 544, 1140, 576, 1.00),
+        _lr("1001096962", 960, 598, 1140, 630, 1.00),
+        _lr("Bank Name", 95, 688, 265, 722, 1.00),
+        _lr("Commercial Bank", 900, 688, 1140, 722, 1.00),
+        _lr("Pay From", 95, 780, 240, 816, 1.00),
+        _lr("**** 8311", 990, 778, 1140, 812, 0.98),
+        _lr("M D H PURNIMA", 910, 832, 1140, 864, 0.99),
+        _lr("Service Charge", 95, 922, 315, 956, 1.00),
+        _lr("LKR .00", 1015, 920, 1140, 954, 0.94),
+        _lr("Date & Time", 95, 1012, 275, 1046, 1.00),
+        _lr("2026-12-30 10:43:34", 865, 1010, 1140, 1044, 0.98),
+        _lr("Receipt ID", 95, 1104, 250, 1138, 1.00),
+        _lr("477699", 1030, 1102, 1140, 1136, 1.00),
+        _lr("Beneficiary Remarks", 95, 1194, 390, 1228, 1.00),
+        _lr("Na", 1085, 1194, 1140, 1228, 1.00),
+        _lr("Transaction Status", 95, 1284, 365, 1318, 1.00),
+        _lr("Success", 1010, 1282, 1140, 1316, 1.00),
+    ]
+    r = extract(lines)
+    assert r.success is True
+    assert r.bank == "ndb"
+    assert r.amount == 1000.0
+    assert r.datetime == "2026-12-30T10:43:34"
+    assert r.payee.name == "Lak Artha"
+    assert r.payee.account == "1001096962"
+    assert r.payee.bank == "Commercial Bank"
+    assert r.payer.name == "M D H PURNIMA"
+    assert r.payer.account == "**** 8311"
+    assert r.fields["Amount"] == "1,000.00"
+    assert r.fields["Beneficiary Account Number"] == "1001096962"
+    assert r.fields["Receipt ID"] == "477699"
+    assert r.fields["Beneficiary Remarks"] == "Na"
+
+
+
+
 
 
 

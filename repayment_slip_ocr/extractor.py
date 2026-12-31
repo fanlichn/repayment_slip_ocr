@@ -4498,6 +4498,13 @@ def _pick_cdm_typed_near(idx: int, ordered, label_line, key: str) -> Optional[st
         elif ox0 >= label_right - 20 and y_overlap > 0:
             # 同带右侧：TIME 竖拍真值常在这里，优先于「下方」
             if kn == "trace":
+                # 拒绝票据右侧边缘/背景上的孤立噪点（如 1 / --）：CDM TRACE 位于 TIME 列下方，
+                # 不会出现在标签右侧极远处。
+                label_w = max(24.0, label_right - label_left)
+                if (ox0 - label_right) > max(420.0, label_w * 4.2):
+                    continue
+                if len(text) == 1 and (ox0 - label_right) > max(260.0, label_w * 2.5):
+                    continue
                 # Perspective tilt moves the printed value down/up as it runs
                 # across the page. Project the label baseline before comparing
                 # neighboring numeric rows; otherwise HHMM can win on confidence.
@@ -4973,6 +4980,8 @@ def _repair_cdm_typed_fields(fields: dict, lines) -> dict:
                     if conf < 0.85:
                         continue
                 extracted = _extract_cdm_typed_substring(key, ln.text)
+                if key == "TRACE" and extracted and len(extracted) < 2:
+                    continue
                 if extracted and _is_plausible_cdm_field_value(key, extracted):
                     conf = float(getattr(ln, "confidence", 0.0) or 0.0)
                     if best is None or conf > best[0]:

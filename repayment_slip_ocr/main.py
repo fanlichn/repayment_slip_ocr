@@ -1048,7 +1048,7 @@ def _cdm_header_standard_windows(img: np.ndarray, lines: List[OcrLine]) -> List[
         gap = max(w * 0.08, time_cx - date_cx)
         boundary = (date_cx + time_cx) / 2
 
-        dy0, dy1 = _col_y_span(date_lines, 0.72, 1.40)
+        dy0, dy1 = _col_y_span(date_lines, 0.72, 1.25)
         dx0 = max(rx0, d_x0 - 0.18 * d_w)
         dx1 = min(t_x0 - 0.15 * d_w, d_x0 + 1.83 * d_w)
         if dx1 - dx0 < 40.0:
@@ -1497,13 +1497,20 @@ def _ocr_cdm_header_band(engine, img, lines: List[OcrLine]) -> List[OcrLine]:
                         scale=1.0,
                     )
                 )
-        # 追加：标准 DATE 列窗口 + CLAHE 放大读；damaged_date_windows（高框下 65%）
-        # 会切掉数字顶部，使 29/12/26 的 6 被读成 0。
+        # 追加：若标准 1.25x 窗口仍未读出有效年份，再用 1.40x + CLAHE 放大读一次 DATE
+        # （避免 29/12/26 的 6 底部被切掉而误读成 20；正常情况不触发，避免影响 27/12/26）。
+        pre_probe = _probe_cdm_result(lines, found, "cdm_header_pre_clahe")
+        pre_year_m = re.match(r"^\s*(20\d{2})[-/]", str((pre_probe.fields or {}).get("DATE") or ""))
+        need_tall_date = not (pre_probe.fields or {}).get("DATE") or (
+            pre_year_m is not None and int(pre_year_m.group(1)) < time.localtime().tm_year - 1
+        )
         std_wins = _cdm_header_standard_windows(img, lines)
         dx0, dy0, dx1, dy1 = std_wins[0] if std_wins else header_wins[0]
+        if need_tall_date:
+            dy1 = min(float(h), dy0 + (dy1 - dy0) * (1.40 / 1.25))
         left, right = max(0, int(dx0)), min(w, int(dx1))
         top, bottom = max(0, int(dy0)), min(h, int(dy1))
-        if right - left >= 40 and bottom - top >= 24:
+        if need_tall_date and right - left >= 40 and bottom - top >= 24:
             dcrop = img[top:bottom, left:right]
             if dcrop.size > 0:
                 for sc in (1.0, 2.5):
@@ -1544,6 +1551,34 @@ def _ocr_cdm_header_band(engine, img, lines: List[OcrLine]) -> List[OcrLine]:
                             )
                         )
     direct_probe = _probe_cdm_result(lines, found, "cdm_header_direct")
+    if not (direct_probe.fields or {}).get("TRACE") and callable(recognize_line):
+        trace_lbls = [
+            ln for ln in lines
+            if _norm_main_label(ln.text) in {"trace", "tace", "trac", "irac", "track"}
+        ]
+        if trace_lbls:
+            tl = max(trace_lbls, key=lambda ln: float(getattr(ln, "confidence", 0.0) or 0.0))
+            tl_x1 = max(p[0] for p in tl.box)
+            tl_w = max(24.0, tl_x1 - min(p[0] for p in tl.box))
+            tl_y0, tl_y1 = min(p[1] for p in tl.box), max(p[1] for p in tl.box)
+            tl_h = max(16.0, tl_y1 - tl_y0)
+            h_img, w_img = img.shape[:2]
+            tx0 = max(0, int(tl_x1 + tl_w * 0.4))
+            tx1 = min(w_img, int(tl_x1 + tl_w * 3.0))
+            ty0 = max(0, int(tl_y0 - tl_h * 0.3))
+            ty1 = min(h_img, int(tl_y1 + tl_h * 0.3))
+            if tx1 - tx0 >= 30 and ty1 - ty0 >= 18:
+                tcrop = img[ty0:ty1, tx0:tx1]
+                if tcrop.size > 0:
+                    tpad = cv2.copyMakeBorder(tcrop, 6, 6, 12, 12, cv2.BORDER_REPLICATE)
+                    traw = [
+                        ln for ln in recognize_line(tpad)
+                        if float(getattr(ln, "confidence", 0.0) or 0.0) >= 0.50
+                    ]
+                    found = dedup_lines(
+                        found + _offset_ocr_lines(traw, dy=float(ty0) - 6.0, dx=float(tx0) - 12.0, scale=1.0)
+                    )
+                    direct_probe = _probe_cdm_result(lines, found, "cdm_header_trace")
     if not _cdm_missing_header_fields(direct_probe):
         return found
     # 若四个票头字段均已有值（仅因 DATE 年份偏旧触发了上面的单行放大 CLAHE 复检），不再进入耗时的 6 窗检测器循环。
@@ -2617,6 +2652,47 @@ def _recognize_impl(buf: bytes, include_lines: bool = False) -> Dict[str, Any]:
                     include_lines=include_lines,
                     pass_name="cdm_header_fallback",
                 )
+    if (
+        _is_cdm_result(result)
+        and not (result.fields or {}).get("TRACE")
+        and callable(getattr(_engine, "recognize_line", None))
+    ):
+        trace_lbls = [
+            ln for ln in unique
+            if _norm_main_label(ln.text) in {"trace", "tace", "trac", "irac", "track"}
+        ]
+        if trace_lbls:
+            tl = max(trace_lbls, key=lambda ln: float(getattr(ln, "confidence", 0.0) or 0.0))
+            tl_x1 = max(p[0] for p in tl.box)
+            tl_w = max(24.0, tl_x1 - min(p[0] for p in tl.box))
+            tl_y0, tl_y1 = min(p[1] for p in tl.box), max(p[1] for p in tl.box)
+            tl_h = max(16.0, tl_y1 - tl_y0)
+            src_img = _variant_img(variants, "color_raw")
+            if src_img is not None:
+                h_img, w_img = src_img.shape[:2]
+                tx0 = max(0, int(tl_x1 + tl_w * 0.4))
+                tx1 = min(w_img, int(tl_x1 + tl_w * 3.0))
+                ty0 = max(0, int(tl_y0 - tl_h * 0.3))
+                ty1 = min(h_img, int(tl_y1 + tl_h * 0.3))
+                if tx1 - tx0 >= 30 and ty1 - ty0 >= 18:
+                    tcrop = src_img[ty0:ty1, tx0:tx1]
+                    if tcrop.size > 0:
+                        tpad = cv2.copyMakeBorder(tcrop, 6, 6, 12, 12, cv2.BORDER_REPLICATE)
+                        traw = [
+                            ln for ln in _engine.recognize_line(tpad)
+                            if float(getattr(ln, "confidence", 0.0) or 0.0) >= 0.50
+                        ]
+                        if traw:
+                            probe = dedup_lines(
+                                unique + _offset_ocr_lines(
+                                    traw, dy=float(ty0) - 6.0, dx=float(tx0) - 12.0, scale=1.0
+                                )
+                            )
+                            candidate = _extract_timed(
+                                probe, include_lines=include_lines, pass_name="cdm_trace_fallback"
+                            )
+                            if (candidate.fields or {}).get("TRACE"):
+                                unique, result = probe, candidate
     # BOC Transaction Details：顶部 LKR 大额常被反光漏读
     if _boc_missing_hero_amount(result):
         extras = []

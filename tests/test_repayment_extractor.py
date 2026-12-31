@@ -8468,6 +8468,42 @@ def test_ndb_receipt_recovers_clipped_pay_to_label():
     assert r.fields["Beneficiary Remarks"] == "Na"
 
 
+def test_combank_cdm_trace_rejects_far_right_margin_single_digit_noise():
+    """ComBank CDM 票据右侧背景边缘的 '1' 噪点不得抢占或冒充 TRACE（3100496579_1798704166785_09320879）。"""
+    base_lines = [
+        _lr("COMMERCIAL BANK OF CEYLON PLC", 275, 287, 943, 346, 0.99),
+        _lr("PANCHIKA-CRM2 BR", 431, 385, 800, 434, 0.99),
+        _lr("DATE", 205, 525, 302, 571, 0.99),
+        _lr("31/12/26", 203, 569, 392, 619, 1.00),
+        _lr("TIME", 474, 523, 572, 571, 0.99),
+        _lr("13:10", 474, 571, 595, 617, 0.99),
+        _lr("TERMINAL ID", 729, 523, 986, 567, 0.99),
+        _lr("RPANCHI2HT", 723, 569, 959, 610, 0.98),
+        _lr("TRACE", 209, 660, 325, 706, 0.99),
+        _lr("1", 1237, 658, 1251, 694, 0.86),  # 票外右边缘噪声
+        _lr("TRANSACTION", 218, 794, 460, 835, 0.99),
+        _lr("CARDLESS DEPOSIT", 526, 798, 928, 833, 0.97),
+        _lr("ACCOUNT NUMBER: 1001096962", 215, 877, 792, 919, 0.99),
+        _lr("CUSTOMER NAME :LAK ARTHA SERVICES", 205, 958, 953, 1004, 0.99),
+        _lr("NOTES", 182, 1444, 302, 1490, 0.99),
+        _lr("VALUE", 381, 1441, 510, 1499, 0.99),
+        _lr("AMOUNT", 896, 1455, 1051, 1515, 0.99),
+        _lr("3", 292, 1535, 327, 1579, 1.00),
+        _lr("LKR 1,000.00", 381, 1535, 666, 1590, 0.98),
+        _lr("3,000.00", 847, 1549, 1051, 1607, 0.99),
+        _lr("DEPOSIT AMOUNT:", 171, 1620, 519, 1678, 0.99),
+        _lr("3,000.00", 847, 1643, 1051, 1701, 0.96),
+        _lr("TRANSACTION STATUS : SUCCESSFUL", 231, 1718, 966, 1792, 0.99),
+    ]
+    # 1) 无 970 时不应误报 TRACE="1"
+    r_no_trace = extract(base_lines)
+    assert r_no_trace.fields.get("TRACE") != "1"
+    # 2) 有 970 时应准确提取 970
+    r_with_trace = extract(base_lines + [_lr("970", 493, 658, 574, 708, 0.95)])
+    assert r_with_trace.fields.get("TRACE") == "970"
+
+
+
 
 
 
